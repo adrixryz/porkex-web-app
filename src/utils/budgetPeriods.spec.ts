@@ -7,9 +7,10 @@ import {
 } from './budgetPeriods'
 import { mutationError } from './validation'
 it('offers week, month and year with week as the default', () => {
-  expect(budgetPeriods.map(item => item.value)).toEqual(['WEEK', 'MONTH', 'YEAR'])
+  expect(budgetPeriods.map(item => item.value)).toEqual(['DAY', 'WEEK', 'MONTH', 'YEAR'])
   expect(initialBudgetPeriod(undefined)).toBe('WEEK')
   expect(initialBudgetPeriod('invalid')).toBe('WEEK')
+  expect(initialBudgetPeriod('DAY')).toBe('DAY')
   expect(initialBudgetPeriod('YEAR')).toBe('YEAR')
   expect(initialBudgetPeriod('MONTH')).toBe('MONTH')
   expect(budgetPeriodName('YEAR')).toBe('Yearly')
@@ -19,7 +20,7 @@ it('maps each dashboard period to its matching budget cycle', () => {
     ['day', 'week', 'month', 'year'].map(period =>
       dashboardBudgetPeriod(period as 'day' | 'week' | 'month' | 'year')
     )
-  ).toEqual(['WEEK', 'WEEK', 'MONTH', 'YEAR'])
+  ).toEqual(['DAY', 'WEEK', 'MONTH', 'YEAR'])
 })
 it('validates yearly budgets before saving them offline', () => {
   expect(

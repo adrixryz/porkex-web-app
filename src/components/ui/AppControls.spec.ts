@@ -9,6 +9,7 @@ import AppActionButton from './AppActionButton.vue'
 import AppFilePicker from './AppFilePicker.vue'
 import AppIconButton from './AppIconButton.vue'
 import AppSelect from './AppSelect.vue'
+import AppDateField from './AppDateField.vue'
 import AppTextField from './AppTextField.vue'
 
 const VBtnStub = { template: '<button><slot /></button>' }
@@ -155,6 +156,20 @@ describe('AppIconButton', () => {
 
     expect(wrapper.find('.v-icon svg').exists()).toBe(true)
     expect(wrapper.find('.v-icon path').attributes('d')).toBe(mdiPencil)
+  })
+})
+
+describe('AppDateField', () => {
+  it.each([
+    ['2026-12-12', '12/12/26'],
+    ['2005-01-01', '01/01/05']
+  ])('shows a short year without changing the ISO date %s', (modelValue, displayed) => {
+    const wrapper = mount(AppDateField, {
+      props: { label: 'Date', modelValue },
+      global: { stubs: { ...stubs, AppDialog: true } }
+    })
+    expect(wrapper.get('input').element.value).toBe(displayed)
+    expect(wrapper.props('modelValue')).toBe(modelValue)
   })
 })
 

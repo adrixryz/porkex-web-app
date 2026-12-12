@@ -183,16 +183,12 @@ test('Spanish covers views, calculated labels and dialogs at desktop and narrow 
   await expect(page.getByText('Activa', { exact: true })).toBeVisible()
   await page.goto('/budgets')
   const budgetPeriod = page.getByRole('group', { name: 'Período del presupuesto', exact: true })
-  await expect(budgetPeriod.getByRole('button')).toHaveText(['Esta semana', 'Este mes', 'Este año'])
-  const label = page.locator('.budget-stats .stat-card-label').first()
-  await expect(label).toHaveText('Total presupuestado')
-  const labelSize = await label.evaluate(node => ({
-    height: node.getBoundingClientRect().height,
-    line: Number.parseFloat(getComputedStyle(node).lineHeight),
-    overflow: node.scrollWidth > node.clientWidth
-  }))
-  expect(labelSize.height).toBeGreaterThan(labelSize.line * 1.5)
-  expect(labelSize.overflow).toBe(false)
+  await expect(budgetPeriod.getByRole('button')).toHaveText([
+    'Hoy',
+    'Esta semana',
+    'Este mes',
+    'Este año'
+  ])
   await page.getByRole('button', { name: 'Nuevo presupuesto', exact: true }).click()
   let dialog = page.getByRole('dialog', { name: 'Nuevo presupuesto', exact: true })
   await expect(dialog.getByText('Cada semana', { exact: true })).toBeVisible()

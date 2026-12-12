@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue'
+import { computed, ref, shallowRef } from 'vue'
 import { outboxRevision, pendingForDisplay } from '@/utils/outbox'
 import { getUser } from '@/utils/api'
 import { scheduledDeletes } from '@/utils/undoDelete'
@@ -11,3 +11,5 @@ export const localPendingCount = computed(() => {
   for (const item of scheduledDeletes.value) ids.add(item.id)
   return ids.size
 })
+
+export const pendingAction = shallowRef<{ id: string; action: 'edit' | 'delete' }>()

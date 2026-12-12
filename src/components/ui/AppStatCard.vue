@@ -5,7 +5,6 @@
       class="app-stat-card d-flex align-center"
       :class="{
         'stat-card-responsive': responsive,
-        'stat-card-responsive-text': responsiveText,
         'stat-card-compact': compact
       }"
     >
@@ -43,7 +42,6 @@ withDefaults(
     valueClass?: string
     caption?: string
     responsive?: boolean
-    responsiveText?: boolean
     compact?: boolean
   }>(),
   {
@@ -75,13 +73,11 @@ withDefaults(
 .stat-card-responsive :deep(.v-avatar) {
   margin-right: 0 !important;
 }
-.stat-card-responsive .stat-card-content,
-.stat-card-responsive-text .stat-card-content {
+.stat-card-responsive .stat-card-content {
   width: 100%;
   container-type: inline-size;
 }
-.stat-card-responsive .stat-card-content > div,
-.stat-card-responsive-text .stat-card-content > div {
+.stat-card-responsive .stat-card-content > div {
   overflow-wrap: anywhere;
 }
 .stat-card-compact {
@@ -108,10 +104,6 @@ withDefaults(
     padding: 12px 8px !important;
     gap: 6px;
   }
-  .stat-card-responsive-text {
-    padding: 12px 8px !important;
-    align-items: flex-start !important;
-  }
   .stat-card-responsive :deep(.v-avatar) {
     width: 40px !important;
     height: 40px !important;
@@ -122,14 +114,12 @@ withDefaults(
     width: 24px;
     height: 24px;
   }
-  .stat-card-responsive .stat-card-label,
-  .stat-card-responsive-text .stat-card-label {
+  .stat-card-responsive .stat-card-label {
     font-size: clamp(10px, 2.8vw, 14px) !important;
     line-height: 1.5;
     white-space: nowrap;
   }
-  .stat-card-responsive .stat-card-value,
-  .stat-card-responsive-text .stat-card-value {
+  .stat-card-responsive .stat-card-value {
     font-size: min(
       clamp(12px, 3.6vw, 20px),
       calc(100cqi / var(--stat-value-length) / 0.68)
@@ -137,18 +127,6 @@ withDefaults(
     line-height: 1.5;
     white-space: nowrap;
     overflow-wrap: normal;
-  }
-  .stat-card-responsive-text .stat-card-content > .text-caption {
-    font-size: clamp(10px, 12cqi, 12px) !important;
-    line-height: 1.4;
-  }
-  .stat-card-responsive-text .stat-card-label {
-    font-size: clamp(10px, 14cqi, 14px) !important;
-    min-height: 3em;
-    white-space: normal;
-  }
-  .stat-card-responsive-text .stat-card-value {
-    font-size: min(24px, calc(100cqi / var(--stat-value-length) / 0.68)) !important;
   }
   .stat-card-responsive.stat-card-compact {
     padding: 8px !important;

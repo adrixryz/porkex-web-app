@@ -12,6 +12,7 @@
     hide-details="auto"
     :disabled="disabled"
     :readonly="readonly"
+    :autofocus="autofocus && model.trim() === '' && !disabled && !readonly"
     :error-messages="messages"
     v-bind="$attrs"
   >
@@ -46,6 +47,7 @@ const props = withDefaults(
     errorMessages?: string | string[]
     disabled?: boolean
     readonly?: boolean
+    autofocus?: boolean
   }>(),
   {
     label: 'Amount',

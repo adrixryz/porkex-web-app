@@ -89,17 +89,8 @@
         <AppSkeleton type="field" class="app-page-skeleton__account" />
         <AppSkeleton type="segmented" class="ml-sm-auto" />
       </div>
-      <v-row
-        v-if="page === 'analytics' || page === 'budgets'"
-        class="mb-4"
-        :class="{ 'app-page-skeleton__budget-stats': page === 'budgets' }"
-      >
-        <v-col
-          v-for="n in page === 'analytics' ? 4 : 3"
-          :key="n"
-          :cols="page === 'analytics' ? 6 : 4"
-          :md="page === 'analytics' ? 3 : 4"
-        >
+      <v-row v-if="page === 'analytics'" class="mb-4">
+        <v-col v-for="n in 4" :key="n" cols="6" md="3">
           <AppStatSkeleton />
         </v-col>
       </v-row>
@@ -306,11 +297,9 @@ withDefaults(
   .app-page-skeleton__account {
     width: 180px;
   }
-  .app-page-skeleton__budget-stats {
-    --v-col-gap-x: 8px;
-  }
   .app-page-skeleton__balance {
     height: 24px;
+    width: min(45cqi, 160px);
     justify-self: end;
   }
 }

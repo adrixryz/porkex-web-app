@@ -1,5 +1,5 @@
 <template>
-  <v-snackbar :model-value="available && !dismissed" :timeout="-1" location="bottom" color="info">
+  <v-snackbar :model-value="available" :timeout="-1" location="bottom" color="info">
     {{ translate('A new version is available.') }}
     <div v-if="!canUpdate" class="text-caption">
       {{ translate('Finish or clear your form before updating.') }}
@@ -9,9 +9,6 @@
       <AppButton variant="text" :disabled="!canUpdate || updating" @click="applyUpdate">{{
         translate('Update')
       }}</AppButton>
-      <AppButton variant="text" :disabled="updating" @click="dismissed = true">{{
-        translate('Later')
-      }}</AppButton>
     </template>
   </v-snackbar>
 </template>
@@ -19,12 +16,11 @@
 <script setup lang="ts">
 import { t as translate } from '@/i18n'
 import AppButton from '@/components/ui/AppButton.vue'
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, onUnmounted, ref } from 'vue'
 import { useRegisterSW } from 'virtual:pwa-register/vue'
 import { hasBusyForms, hasUnsavedChanges } from '@/composables/useUnsavedChanges'
 import { activeWrites } from '@/utils/api'
 
-const dismissed = ref(false)
 const updating = ref(false)
 const error = ref('')
 const needsReload = ref(false)
@@ -55,7 +51,6 @@ function completeActivation(worker?: ServiceWorker) {
   if (requested && canUpdate.value) window.location.reload()
   else {
     needsReload.value = true
-    dismissed.value = false
     updating.value = false
     requested = false
   }
@@ -67,9 +62,6 @@ function activationFailed() {
   requested = false
 }
 const available = computed(() => needRefresh.value || needsReload.value)
-watch(needRefresh, value => {
-  if (value) dismissed.value = false
-})
 
 async function applyUpdate() {
   if (!canUpdate.value || updating.value) return
@@ -87,7 +79,31 @@ async function applyUpdate() {
         }
         stopWatchingActivation()
         worker.addEventListener('statechange', onStateChange)
+        // A browser can suspend the waiting worker before delivery. Retry the
+        // same accepted worker once and never strand the button in its busy state.
+        const retry = window.setTimeout(() => {
+          if (worker.state !== 'installed' || !canUpdate.value) return
+          try {
+            worker.postMessage({ type: 'SKIP_WAITING' })
+          } catch {
+            activationFailed()
+          }
+        }, 2000)
+        // Chromium may change the controller without delivering statechange to
+        // the object returned by a previous registration lookup.
+        const onControllerChange = () => {
+          if (navigator.serviceWorker?.controller === worker) completeActivation(worker)
+        }
+        navigator.serviceWorker?.addEventListener('controllerchange', onControllerChange)
+        const timeout = window.setTimeout(() => {
+          if (worker.state === 'activated' || currentRegistration.active === worker)
+            completeActivation(worker)
+          else activationFailed()
+        }, 15_000)
         stopWatchingActivation = () => {
+          navigator.serviceWorker?.removeEventListener('controllerchange', onControllerChange)
+          window.clearTimeout(retry)
+          window.clearTimeout(timeout)
           worker.removeEventListener('statechange', onStateChange)
           stopWatchingActivation = () => {}
         }
@@ -110,13 +126,14 @@ async function applyUpdate() {
 const preloadError = (event: Event) => {
   event.preventDefault()
   needsReload.value = true
-  dismissed.value = false
   void registration?.update().catch(() => {})
 }
 const checkUpdate = () => {
+  // A focus event often fires when the form confirmation closes. Starting
+  // another update check then can race activation of the accepted worker.
+  if (available.value || updating.value || registration?.waiting || registration?.installing) return
   if (document.visibilityState === 'hidden' || Date.now() - lastCheck < 60_000) return
   lastCheck = Date.now()
-  if (available.value) dismissed.value = false
   void registration?.update().catch(() => {})
 }
 window.addEventListener('vite:preloadError', preloadError)

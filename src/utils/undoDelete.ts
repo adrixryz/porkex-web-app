@@ -1,3 +1,5 @@
+import { stageBackground } from './backgroundSync'
+import type { SyncJob } from './syncJob'
 import { computed, ref, watch } from 'vue'
 import { transactionTypeReviver } from './transactionTypes'
 import type { Transaction } from '@/types'
@@ -72,7 +74,7 @@ function refresh() {
     deleteError.value = (error as Error).message
   }
 }
-function write(
+async function write(
   value: ScheduledDelete[],
   failure = 'Could not schedule the deletion on this device. The movement has been kept.'
 ) {
@@ -82,6 +84,7 @@ function write(
     throw new Error(failure)
   }
   refresh()
+  await stageBackground()
 }
 export const waitingDeletes = computed(() => {
   void revision.value
@@ -127,7 +130,7 @@ export async function undoDelete(id: string) {
       throw new Error(
         'This deletion can no longer be undone. It has already been published or its Undo window has ended.'
       )
-    write(all.filter(item => item !== selected))
+    await write(all.filter(item => item !== selected))
   })
 }
 export const hiddenTransactionIds = computed(() => {
@@ -205,7 +208,7 @@ async function scheduleDeletion(target: Pick<ScheduledDelete, 'transaction' | 'o
         item.userId === userId && item.deadline > now ? { ...item, deadline } : item
       )
       value.push({ id: crypto.randomUUID(), userId, deadline, ...target })
-      write(value)
+      await write(value)
       clock.value = now
       deleteError.value = ''
     })
@@ -228,7 +231,7 @@ export async function undoDeletes() {
     await withOutboxLock(LOCK, async () => {
       // Re-read under the publication lock. Only still-scheduled IDs from the
       // click can be canceled; an already published DELETE is never reversed.
-      write(
+      await write(
         read().filter(item => item.userId !== userId || !selected.has(item.id)),
         'Could not save Undo on this device. The deletion is still pending; retry before it is sent.'
       )
@@ -256,7 +259,7 @@ export async function publishScheduledDeletes() {
           ...deletionMutation(item),
           userId
         })
-        write(read().filter(value => value.id !== item.id))
+        await write(read().filter(value => value.id !== item.id))
       }
       deleteError.value = ''
     })
@@ -332,4 +335,21 @@ export function startUndoRecovery() {
     window.removeEventListener('focus', resume)
     document.removeEventListener('visibilitychange', resume)
   }
+}
+
+export function backgroundDeletions(userId: number) {
+  return read()
+    .filter(row => row.userId === userId)
+    .map(row => ({
+      ...deletionMutation(row),
+      userId,
+      deadline: row.deadline,
+      attempts: 0,
+      status: 'pending' as const,
+      createdAt: row.deadline
+    }))
+}
+export async function acceptDeletions(userId: number, scheduled: SyncJob['scheduled']) {
+  const expired = new Set(scheduled.filter(row => row.deadline <= Date.now()).map(row => row.id))
+  if (expired.size) await write(read().filter(row => row.userId !== userId || !expired.has(row.id)))
 }

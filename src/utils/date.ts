@@ -1,5 +1,6 @@
 import { weekStartIndex } from './preferences'
-import { calendarState } from './calendar'
+import { getTimeZone } from './calendar'
+import { dayInZone } from './timeZone'
 import { getLanguage } from '@/i18n'
 
 export const dateLocale = () => (getLanguage() === 'es' ? 'es-PE' : 'en-US')
@@ -22,7 +23,7 @@ export function toDateOnly(d: Date): string {
 }
 
 /**
- * The value shown in <input type="date"> for a stored transaction date. Stored
+ * The calendar field model for a stored transaction date. Stored
  * dates are UTC midnights, so the day is read with getUTC*.
  */
 export function toDateInput(value: string | Date): string {
@@ -32,12 +33,11 @@ export function toDateInput(value: string | Date): string {
 }
 
 export function todayInput(): string {
-  void calendarState.value
-  return toDateOnly(new Date())
+  return dayInZone(getTimeZone())
 }
 
 /**
- * The value of <input type="date"> is already the calendar day the API
+ * The calendar field model is already the calendar day the API
  * expects, so it is sent as-is. Empty means "no date chosen".
  */
 export function fromDateInput(value: string): string {
@@ -100,23 +100,23 @@ export function formatDateTime(value: string | Date): string {
   return d.toLocaleString(dateLocale(), { dateStyle: 'medium', timeStyle: 'short' })
 }
 
-export function startOfMonth(date = new Date()): Date {
+export function startOfMonth(date = parseDateOnly(todayInput())!): Date {
   return new Date(date.getFullYear(), date.getMonth(), 1)
 }
 
-export function endOfMonth(date = new Date()): Date {
+export function endOfMonth(date = parseDateOnly(todayInput())!): Date {
   return new Date(date.getFullYear(), date.getMonth() + 1, 0, 23, 59, 59, 999)
 }
 
 // Weeks start on the user's configured first day (Monday by default, ISO-8601).
-export function startOfWeek(date = new Date()): Date {
+export function startOfWeek(date = parseDateOnly(todayInput())!): Date {
   const d = new Date(date.getFullYear(), date.getMonth(), date.getDate())
   const daysSinceFirst = (d.getDay() - weekStartIndex() + 7) % 7
   d.setDate(d.getDate() - daysSinceFirst)
   return d
 }
 
-export function endOfWeek(date = new Date()): Date {
+export function endOfWeek(date = parseDateOnly(todayInput())!): Date {
   const d = startOfWeek(date)
   d.setDate(d.getDate() + 6)
   d.setHours(23, 59, 59, 999)

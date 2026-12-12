@@ -14,6 +14,7 @@ export function usePendingCatalog<T extends { id: string }>(
     const rows = new Map(source.value.map(row => [row.id, row]))
     if (!userId) return []
     for (const op of pendingForDisplay(userId)) {
+      if (op.status === 'blocked') continue
       if (op.path !== path && !op.path.startsWith(path + '/')) continue
       let body: Record<string, unknown>
       try {

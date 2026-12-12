@@ -24,17 +24,13 @@
         />
         <AppMoneyField
           v-model="form.amount"
+          autofocus
           :max="goalLimit ?? 10_000_000"
           :error-messages="
             exceedsGoal ? translate('This amount exceeds the remaining savings goal target.') : []
           "
         />
-        <AppTextField
-          v-model="form.date"
-          :label="translate('Date')"
-          type="date"
-          :max="todayInput()"
-        />
+        <AppDateField v-model="form.date" :label="translate('Date')" :max="todayInput()" />
         <AppTextField
           v-model="form.comment"
           :label="translate('Comment (optional)')"
@@ -93,6 +89,7 @@ import AppDialog from './ui/AppDialog.vue'
 import AppConfirmDialog from './ui/AppConfirmDialog.vue'
 import AppSelect from './ui/AppSelect.vue'
 import AppTextField from './ui/AppTextField.vue'
+import AppDateField from './ui/AppDateField.vue'
 import AppButton from './ui/AppButton.vue'
 const props = defineProps<{
   modelValue: boolean
@@ -209,11 +206,7 @@ async function save() {
       })
     })
     if (!res.ok) throw new Error((await res.json()).error)
-    showSnack(
-      isQueuedResponse(res)
-        ? 'Transfer saved on this device. Pending synchronization.'
-        : 'Transfer saved.'
-    )
+    if (!isQueuedResponse(res)) showSnack('Transfer saved.')
     confirming.value = false
     emit('saved')
     emit('update:modelValue', false)

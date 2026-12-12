@@ -121,6 +121,7 @@ import AppFormFields from '@/components/ui/AppFormFields.vue'
 import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { authApi, setToken, setUser } from '@/utils/api'
+import { deviceTimeZone } from '@/utils/timeZone'
 import { setCurrencyByCode } from '@/utils/currency'
 import { applyPreferences } from '@/utils/preferences'
 import { protectProfileChanges } from '@/utils/profile'
@@ -217,6 +218,7 @@ const submit = async () => {
       ? { email: form.value.email.trim(), password: form.value.password }
       : {
           name: form.value.name.trim(),
+          timeZone: deviceTimeZone(),
           email: form.value.email.trim(),
           password: form.value.password
         }

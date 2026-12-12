@@ -75,6 +75,11 @@
                   :loading="savingCurrency"
                   @update:model-value="onCurrencyChange"
                 ></AppSelect>
+                <TimeZoneSelect
+                  :model-value="getTimeZone()"
+                  :disabled="savingPreferences"
+                  @update:model-value="onTimeZoneChange"
+                />
                 <AppSelect
                   v-model="defaultPeriod"
                   :items="periodOptions"
@@ -273,6 +278,9 @@
 
 <script setup lang="ts">
 import { t as translate } from '@/i18n'
+import TimeZoneSelect from '@/components/TimeZoneSelect.vue'
+import { getTimeZone } from '@/utils/calendar'
+import { isTimeZone } from '@/utils/timeZone'
 import AppFormFields from '@/components/ui/AppFormFields.vue'
 import AppPageSkeleton from '@/components/AppPageSkeleton.vue'
 import MovementCsvImportDialog from '@/components/MovementCsvImportDialog.vue'
@@ -295,7 +303,8 @@ import AppSelect from '@/components/ui/AppSelect.vue'
 import AppTextField from '@/components/ui/AppTextField.vue'
 const { showSnack } = useSnackbar()
 import { useRouter } from 'vue-router'
-import { api, securityApi, clearAuth, setUser, getUser } from '@/utils/api'
+import { api, isQueuedResponse, securityApi, clearAuth, setUser, getUser } from '@/utils/api'
+import { outboxRevision } from '@/utils/outbox'
 import { protectProfileChanges, refreshAccountProfile } from '@/utils/profile'
 import { useAsyncData } from '@/composables/useAsyncData'
 import type {
@@ -435,7 +444,7 @@ const EMPTY_PROFILE: Profile = {
 }
 
 const {
-  data: profile,
+  data: savedProfile,
   loading,
   hasLoaded,
   error: profileError,
@@ -444,9 +453,19 @@ const {
   cacheKey: '/profile'
 })
 
-// The account wins over whatever this browser had cached.
+// A cached profile may predate local edits, including after a reload.
+const profile = computed(() => {
+  void outboxRevision.value
+  try {
+    return protectProfileChanges(savedProfile.value)
+  } catch {
+    // The sync panel reports damaged queue data. Keep the last readable profile available.
+    return savedProfile.value
+  }
+})
+
 function applyProfile(data: Profile) {
-  profile.value = data
+  savedProfile.value = data
   editName.value = data.name
   if (data.currency) {
     setCurrencyByCode(data.currency)
@@ -475,9 +494,15 @@ async function onFullRestore() {
 // Background refresh must not replace an unfinished edit or an offline choice.
 watch(profile, (data, previous) => {
   if (!data.id) return
-  data = protectProfileChanges(data)
   if (!editName.value || editName.value === previous.name) editName.value = data.name
-  if (!savingCurrency.value && !savingPreferences.value) {
+  const current = getUser()
+  if (current && current.name !== data.name) setUser({ ...current, name: data.name })
+})
+
+// A retry of an unrelated write must not reapply older preferences.
+watch(savedProfile, () => {
+  const data = profile.value
+  if (data.id && !savingCurrency.value && !savingPreferences.value) {
     setCurrencyByCode(data.currency)
     selectedCurrency.value =
       CURRENCIES.find(c => c.code === data.currency) ?? selectedCurrency.value
@@ -487,8 +512,6 @@ watch(profile, (data, previous) => {
     decimalSeparator.value = getDecimalSeparator()
     selectedLanguage.value = getLanguage()
   }
-  const current = getUser()
-  if (current && current.name !== data.name) setUser({ ...current, name: data.name })
 })
 
 const updateProfile = async () => {
@@ -501,17 +524,12 @@ const updateProfile = async () => {
       body: JSON.stringify({ name: cleanName })
     })
     if (res.ok) {
-      // A 202 with { queued: true } means the device is offline and the write
-      // was queued for replay. It has no Profile payload, so applying the
-      // response used to blank the name field; instead the change is applied
-      // locally and the user is told it will sync later.
+      // A queued write has no Profile payload. Keep the local name until replay.
       const data = (await res.json().catch(() => null)) as (Profile & { queued?: boolean }) | null
       if (data?.queued) {
-        profile.value = { ...profile.value, name: cleanName }
         editName.value = cleanName
         const currentUser = getUser()
         if (currentUser) setUser({ ...currentUser, name: cleanName })
-        showSnack('You are offline: the change will be saved when the connection is back.', 'info')
       } else if (data) {
         applyProfile({ ...profile.value, ...data })
         // Update localStorage user data so sidebar reflects changes
@@ -548,22 +566,10 @@ const onCurrencyChange = async (val: CurrencyOption | string | null) => {
     if (!res.ok) {
       const data = await res.json().catch(() => null)
       showSnack(data?.error || 'Could not save the currency.', 'error')
-    } else {
-      const data = (await res.json().catch(() => null)) as { queued?: boolean } | null
-      if (data?.queued) {
-        showSnack(
-          translate(
-            'Currency changed to {0} ({1}); it will be saved when the connection is back.',
-            { 0: currency.symbol, 1: currency.code }
-          ),
-          'info'
-        )
-      } else {
-        showSnack(
-          translate('Currency changed to {0} ({1})', { 0: currency.symbol, 1: currency.code }),
-          'success'
-        )
-      }
+    } else if (!isQueuedResponse(res)) {
+      showSnack(
+        translate('Currency changed to {0} ({1})', { 0: currency.symbol, 1: currency.code })
+      )
     }
   } catch (e) {
     console.error(e)
@@ -572,29 +578,36 @@ const onCurrencyChange = async (val: CurrencyOption | string | null) => {
   savingCurrency.value = false
 }
 
-// Same pattern as the currency: the three display preferences are applied
-// locally first (the whole app follows immediately, even offline), then
-// persisted to the account; a queued write is reported as such.
-async function savePreference(
-  payload: Record<string, string>,
-  savedMessage: string,
-  queuedMessage: string
-) {
+// Preferences apply locally first and synchronize with the profile in the background.
+async function savePreference(payload: Record<string, string>, savedMessage: string) {
   savingPreferences.value = true
   try {
     const res = await api('/profile', { method: 'PUT', body: JSON.stringify(payload) })
     if (!res.ok) {
       const data = await res.json().catch(() => null)
       showSnack(data?.error || 'Could not save the preference.', 'error')
-    } else {
-      const data = (await res.json().catch(() => null)) as { queued?: boolean } | null
-      showSnack(data?.queued ? queuedMessage : savedMessage, data?.queued ? 'info' : 'success')
+      return false
     }
+    if (!isQueuedResponse(res)) showSnack(savedMessage)
+    return true
   } catch (e) {
     console.error(e)
     showSnack('The preference changed on this device, but could not be saved.', 'error')
+    return false
+  } finally {
+    savingPreferences.value = false
   }
-  savingPreferences.value = false
+}
+
+async function onTimeZoneChange(value: string | null | undefined) {
+  const user = getUser()
+  if (!user || !isTimeZone(value) || value === getTimeZone()) return
+  const previous = getTimeZone()
+  setUser({ ...user, timeZone: value })
+  const saved = await savePreference({ timeZone: value }, translate('Time zone updated.'))
+  const current = getUser()
+  if (!saved && current?.id === user.id && current.timeZone === value)
+    setUser({ ...current, timeZone: previous })
 }
 
 const onDefaultPeriodChange = async (value: string | null) => {
@@ -603,10 +616,7 @@ const onDefaultPeriodChange = async (value: string | null) => {
   const title = periodOptions.value.find(p => p.value === defaultPeriod.value)?.title ?? ''
   await savePreference(
     { defaultPeriod: defaultPeriod.value },
-    translate('Default period changed to {0}', { 0: title }),
-    translate('Default period changed to {0}; it will be saved when the connection is back.', {
-      0: title
-    })
+    translate('Default period changed to {0}', { 0: title })
   )
 }
 
@@ -616,11 +626,7 @@ const onWeekStartChange = async (value: string | null) => {
   const title = weekDayOptions.value.find(d => d.value === weekStart.value)?.title ?? ''
   await savePreference(
     { firstDayOfWeek: weekStart.value },
-    translate('First day of the week changed to {0}', { 0: title }),
-    translate(
-      'First day of the week changed to {0}; it will be saved when the connection is back.',
-      { 0: title }
-    )
+    translate('First day of the week changed to {0}', { 0: title })
   )
 }
 
@@ -630,10 +636,7 @@ const onDecimalSeparatorChange = async (value: string | null) => {
   const label = separatorOptions.value.find(o => o.value === decimalSeparator.value)?.label ?? ''
   await savePreference(
     { decimalSeparator: decimalSeparator.value },
-    translate('Decimal separator changed to {0}', { 0: translate(label) }),
-    translate('Decimal separator changed to {0}; it will be saved when the connection is back.', {
-      0: translate(label)
-    })
+    translate('Decimal separator changed to {0}', { 0: translate(label) })
   )
 }
 
@@ -641,11 +644,7 @@ const onLanguageChange = async (value: string | null) => {
   if (value !== 'en' && value !== 'es') return
   setLanguage(value)
   selectedLanguage.value = getLanguage()
-  await savePreference(
-    { language: value },
-    translate('Language updated.'),
-    translate('Language saved on this device. Pending synchronization.')
-  )
+  await savePreference({ language: value }, translate('Language updated.'))
 }
 
 // A password change is never queued offline (see api.ts): it needs an

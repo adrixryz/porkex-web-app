@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test'
+import { quickAction } from './actions'
 
 for (const [name, path] of [
   ['dashboard', '/'],
@@ -35,7 +36,8 @@ for (const [name, path] of [
             message: `${name} skeleton overflows at ${width}px`
           })
           .toBe(true)
-        if (name === 'dashboard' || name === 'budgets') {
+        if (name === 'budgets') await expect(skeleton.locator('.app-stat-skeleton')).toHaveCount(0)
+        if (name === 'dashboard') {
           const stats = skeleton.locator('.app-stat-skeleton')
           await expect(stats).toHaveCount(3)
           const tops = await stats.evaluateAll(cards =>
@@ -95,6 +97,18 @@ test('accepted shared control sizes preserve dialog, Preferences and floating ac
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   }
   await page.goto('/budgets')
+  const budgetPeriod = page.getByRole('group', { name: 'Budget period', exact: true })
+  await expect(budgetPeriod.getByRole('button')).toHaveCount(4)
+  await expect
+    .poll(() =>
+      budgetPeriod.locator('button').evaluateAll(buttons =>
+        buttons.every(button => {
+          const text = button.querySelector('.v-btn__content')!
+          return text.scrollWidth + 6 <= button.clientWidth
+        })
+      )
+    )
+    .toBe(true)
   await page.getByRole('button', { name: 'New Budget', exact: true }).click()
   const dialog = page.getByRole('dialog')
   for (const field of await dialog.locator('.v-select .v-field').all())
@@ -148,7 +162,9 @@ test('dashboard period starts from Settings and layout changes at 600 and 960 wi
       const bounds = (selector: string) => element.querySelector(selector)!.getBoundingClientRect()
       const account = bounds('.dashboard-account'),
         period = bounds('.dashboard-period'),
-        kpis = bounds('.dashboard-kpis')
+        kpis = bounds('.dashboard-kpis'),
+        balance = bounds('.dashboard-total'),
+        controls = bounds('.balance-controls')
       const values = [...element.querySelectorAll('.stat-card-value')].map(value => ({
         font: getComputedStyle(value).fontSize,
         fits: value.scrollWidth <= value.clientWidth + 1
@@ -157,13 +173,16 @@ test('dashboard period starts from Settings and layout changes at 600 and 960 wi
         account: { x: account.x, right: account.right, bottom: account.bottom },
         period: { x: period.x, y: period.y },
         kpis: { x: kpis.x, y: kpis.y },
+        sameRow: balance.left >= controls.right && balance.top < controls.bottom,
         values
       }
     })
     expect(new Set(layout.values.map(value => value.font)).size).toBe(1)
     expect(layout.values.every(value => value.fits)).toBe(true)
-    if (width < 600) expect(layout.period.y).toBeGreaterThanOrEqual(layout.account.bottom)
-    else expect(layout.period.x).toBeGreaterThanOrEqual(layout.account.right)
+    if (width < 600) {
+      expect(layout.sameRow).toBe(true)
+      expect(layout.period.y).toBeGreaterThanOrEqual(layout.account.bottom)
+    } else expect(layout.period.x).toBeGreaterThanOrEqual(layout.account.right)
     if (width < 960) expect(layout.kpis.y).toBeGreaterThan(layout.period.y)
     else expect(layout.kpis.x).toBeGreaterThan(layout.period.x)
     expect(
@@ -173,51 +192,91 @@ test('dashboard period starts from Settings and layout changes at 600 and 960 wi
   }
 })
 
-test('budget summaries stay in one row and use available text width with matching value sizes', async ({
-  page
+test('offline Dashboard keeps goal balances in Total without listing goals as accounts', async ({
+  page,
+  context
 }) => {
-  await page.route('**/api/budgets?*', route =>
+  const main = {
+    id: 'main-1',
+    userId: 1,
+    name: 'Main',
+    isMain: true,
+    archived: false,
+    openingBalance: 1300,
+    balance: 1300
+  }
+  const goal = {
+    ...main,
+    id: 'trip',
+    name: 'Trip',
+    isMain: false,
+    isGoal: true,
+    balance: 100,
+    openingBalance: 100
+  }
+  await page.route('**/api/accounts?includeGoals=true', route =>
+    route.fulfill({ json: [main, goal] })
+  )
+  await page.route('**/api/dashboard?*', route =>
     route.fulfill({
       json: {
-        budgets: [
-          {
-            id: 1,
-            accountId: 'main-1',
-            account: { id: 'main-1', name: 'Main', archived: false },
-            categoryId: 1,
-            period: 'MONTH',
-            amount: 680,
-            spent: 917.04,
-            remaining: -237.04,
-            usagePercent: 135,
-            overBudget: true,
-            category: { id: 1, name: 'Food', color: '#EA4335', type: 'Expense' }
-          }
-        ],
-        totals: []
+        globalBalance: 1400,
+        totalIncome: 0,
+        totalExpense: 0,
+        transactionCount: 0,
+        recentTransactions: [],
+        pieChartData: []
       }
     })
   )
-  await page.goto('/budgets?period=MONTH')
-  await expect(page.locator('.budget-stats .v-card')).toHaveCount(3)
-  for (const width of [1280, 600, 390, 320]) {
+  await page.goto('/')
+  const total = page.locator('.dashboard-total')
+  await expect(total).toHaveText('$1,400.00')
+  await page.locator('.balance-select').click()
+  await expect(page.getByRole('option')).toHaveText(['Total', 'Main'])
+  await page.keyboard.press('Escape')
+  await page.evaluate(() => navigator.serviceWorker.ready.then(() => undefined))
+  await context.setOffline(true)
+  await quickAction(page, 'Expense')
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Amount', { exact: true }).fill('12.34')
+  await dialog.locator('.v-select').filter({ hasText: 'Category' }).click()
+  await page.getByRole('option', { name: 'Food', exact: true }).click()
+  await dialog.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(total).toHaveText('$1,387.66')
+  await page.reload()
+  await expect(total).toHaveText('$1,387.66')
+})
+
+test('narrow category comparison fits both periods and change in the viewport', async ({
+  page
+}) => {
+  await page.route('**/api/transactions/local', route => route.fulfill({ status: 503 }))
+  await page.route('**/api/analytics/category-comparison?*', route =>
+    route.fulfill({
+      json: {
+        mode: 'month',
+        type: 'Expense',
+        anchor: new URL(route.request().url()).searchParams.get('anchor'),
+        categoryComparison: [
+          {
+            name: 'Long category for the narrow comparison layout',
+            color: '#EA4335',
+            previous: 10000,
+            current: 12345.67,
+            changePercent: 23.46
+          }
+        ]
+      }
+    })
+  )
+  await page.goto('/analytics')
+  const table = page.locator('.comparison-table .v-table__wrapper')
+  await expect(table).toContainText('$12,345.67')
+  for (const width of [390, 320]) {
     await page.setViewportSize({ width, height: 900 })
-    const cards = await page.locator('.budget-stats .v-card').evaluateAll(elements =>
-      elements.map(element => {
-        const box = element.getBoundingClientRect(),
-          value = element.querySelector('.stat-card-value')!
-        return {
-          y: box.y,
-          font: getComputedStyle(value).fontSize,
-          fits: value.scrollWidth <= value.clientWidth + 1
-        }
-      })
-    )
-    expect(
-      Math.max(...cards.map(card => card.y)) - Math.min(...cards.map(card => card.y))
-    ).toBeLessThan(1)
-    expect(new Set(cards.map(card => card.font)).size).toBe(1)
-    expect(cards.every(card => card.fits)).toBe(true)
+    await expect.poll(() => table.evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0)
+    await expect(table.getByRole('columnheader', { name: 'Change' })).toBeVisible()
   }
 })
 

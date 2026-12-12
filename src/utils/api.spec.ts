@@ -13,11 +13,20 @@ import {
   setUser,
   syncPendingWrites
 } from './api'
-import { enqueue, flushOutbox, pendingCount, setOutboxUser, type QueuedMutation } from './outbox'
+import {
+  enqueue,
+  firstBlockedMutation,
+  revisePending,
+  flushOutbox,
+  pendingCount,
+  setOutboxUser,
+  type QueuedMutation
+} from './outbox'
 import { writeCache } from './cache'
 import { resetConnection } from './connection'
 import { DATA_REVALIDATE_EVENT } from './revalidation'
 import { deferred, installTestLocks } from './locks.test-helper'
+import { lastConfirmedWrite } from './syncStatus'
 
 // Transport fixtures are complete domain payloads; validation has its own negative tests.
 function api(path: string, options: RequestInit = {}) {
@@ -174,7 +183,7 @@ it('keeps catalog create keys stable across a lost response and replay', async (
     vi.fn(async (_url: string, options: RequestInit) => {
       bodies.push(JSON.parse(options.body as string))
       if (bodies.length === 1) throw new TypeError('Lost response')
-      return new Response('{}')
+      return Response.json({ id: 42 })
     })
   )
   try {
@@ -501,6 +510,55 @@ describe('ordered writes and session boundaries', () => {
     ...over
   })
 
+  it('persists the original create before sending and settles it when confirmed', async () => {
+    const received = deferred<void>()
+    const response = deferred<Response>()
+    const send = vi.fn(async (_url: string, options: RequestInit) => {
+      const pending = JSON.parse(localStorage.getItem('porkex_outbox') ?? '[]')[0]
+      expect(pending.outcome).toBe('unknown')
+      expect(pending.body).toBe(options.body)
+      received.resolve()
+      return response.promise
+    })
+    vi.stubGlobal('fetch', send)
+    try {
+      const write = api('/transactions', { method: 'POST', body: '{}' })
+      await received.promise
+      expect(pendingCount.value).toBe(1)
+      expect(lastConfirmedWrite(1)).toBeNull()
+      response.resolve(new Response('{}', { status: 201 }))
+      expect((await write).status).toBe(201)
+      expect(pendingCount.value).toBe(0)
+      expect(lastConfirmedWrite(1)).toBeGreaterThan(0)
+      expect(lastConfirmedWrite(2)).toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('persists a second save while the first replay is still waiting for the server', async () => {
+    await enqueue(pending())
+    const started = deferred<void>()
+    const reply = deferred<Response>()
+    const send = vi.fn(async () => {
+      started.resolve()
+      return reply.promise
+    })
+    vi.stubGlobal('fetch', send)
+    const replay = syncPendingWrites()
+    try {
+      await started.promise
+      const second = await api('/transactions/7', { method: 'PUT', body: '{"amount":20}' })
+      expect(isQueuedResponse(second)).toBe(true)
+      expect(pendingCount.value).toBe(2)
+      expect(send).toHaveBeenCalledOnce()
+    } finally {
+      reply.resolve(new Response('{}', { status: 503 }))
+      await replay
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('sends the old edit before the new edit, preventing rollback', async () => {
     await enqueue(pending())
     const amounts: number[] = []
@@ -663,14 +721,15 @@ describe('confirmed synchronization and response metadata', () => {
     vi.unstubAllGlobals()
   })
 
-  it('uses the current browser timezone on reads and replays while preserving body dates', async () => {
+  it('uses the account timezone on reads and replays while preserving body dates', async () => {
+    setUser({ id: 1, name: 'Test', email: 'test@example.com', timeZone: 'Europe/Madrid' })
     const send = vi.fn(
       async (_url: string, _options: RequestInit) => new Response('{}', { status: 200 })
     )
     vi.stubGlobal('fetch', send)
     await api('/dashboard')
     const headers = new Headers(send.mock.calls[0]?.[1].headers)
-    expect(headers.get('X-Porkex-Time-Zone')).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone)
+    expect(headers.get('X-Porkex-Time-Zone')).toBe('Europe/Madrid')
     await enqueue({
       id: 'zone',
       userId: 1,
@@ -684,11 +743,33 @@ describe('confirmed synchronization and response metadata', () => {
     })
     await syncPendingWrites()
     const queuedHeaders = new Headers(send.mock.calls.at(-1)?.[1].headers)
-    expect(queuedHeaders.get('X-Porkex-Time-Zone')).toBe(
-      Intl.DateTimeFormat().resolvedOptions().timeZone
-    )
+    expect(queuedHeaders.get('X-Porkex-Time-Zone')).toBe('Europe/Madrid')
     expect(JSON.parse(send.mock.calls.at(-1)![1].body as string).date).toBe('2026-10-16')
     vi.unstubAllGlobals()
+  })
+
+  it('replays a balance edit with the timezone captured when it was saved', async () => {
+    const send = vi.fn(
+      async (_url: string, _options: RequestInit) => new Response('{}', { status: 200 })
+    )
+    vi.stubGlobal('fetch', send)
+    const user = { id: 1, name: 'Test', email: 'test@example.com' }
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
+    try {
+      setUser({ ...user, timeZone: 'Pacific/Kiritimati' })
+      const response = await api('/accounts/cash', { method: 'PUT', body: '{"balance":20}' })
+      expect(isQueuedResponse(response)).toBe(true)
+      expect(send).not.toHaveBeenCalled()
+      online.mockReturnValue(true)
+      setUser({ ...user, timeZone: 'America/Lima' })
+      await syncPendingWrites()
+      expect(new Headers(send.mock.calls[0]?.[1].headers).get('X-Porkex-Time-Zone')).toBe(
+        'Pacific/Kiritimati'
+      )
+    } finally {
+      vi.unstubAllGlobals()
+      vi.restoreAllMocks()
+    }
   })
 
   it('reports incomplete recurring materialization while retaining useful API data', async () => {
@@ -862,4 +943,32 @@ describe('cold or temporarily unavailable API gateways', () => {
       }
     }
   )
+})
+
+it('preserves an older local edit for explicit correction when the server has a newer version', async () => {
+  const fetcher = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ id: 21, syncStatus: 'superseded' }))
+    .mockResolvedValueOnce(Response.json({ id: 21, syncStatus: 'applied' }))
+  vi.stubGlobal('fetch', fetcher)
+  try {
+    const response = await api('/transactions/21', {
+      method: 'PUT',
+      body: JSON.stringify({ date: '2026-01-01', comment: 'Local', amount: 16 })
+    })
+    expect(response.status).toBe(202)
+    const item = firstBlockedMutation.value!
+    expect(item.lastError).toContain('newer edit')
+    expect(item.outcome).toBe('rejected')
+    await syncPendingWrites()
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    await revisePending(item.id, item.body!)
+    await syncPendingWrites()
+    expect(pendingCount.value).toBe(0)
+    expect(JSON.parse(fetcher.mock.calls[1]![1].body).mutationId).not.toBe(
+      JSON.parse(item.body!).mutationId
+    )
+  } finally {
+    vi.unstubAllGlobals()
+  }
 })

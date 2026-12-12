@@ -40,8 +40,13 @@
         </div>
       </div>
     </template>
-    <v-progress-linear v-if="loading" indeterminate height="2" />
-    <AppCardBody padding="pa-0">
+    <AppCardBody
+      ref="comparisonBody"
+      padding="pa-0"
+      class="comparison-body"
+      :style="{ minHeight: retainedBodyHeight ? retainedBodyHeight + 'px' : undefined }"
+    >
+      <v-progress-linear v-if="loading" class="comparison-progress" indeterminate height="2" />
       <v-alert v-if="error" type="error" density="compact" class="ma-4">{{
         translate(error)
       }}</v-alert>
@@ -69,12 +74,16 @@
                   </div>
                 </td>
                 <td class="text-right text-on-surface-variant">
-                  {{ cs }}{{ formatMoney(category.previous) }} ·
-                  {{ share(category.previous, totals.previous) }}%
+                  {{ cs }}{{ formatMoney(category.previous) }}
+                  <span class="comparison-share"
+                    >{{ share(category.previous, totals.previous) }}%</span
+                  >
                 </td>
                 <td class="text-right font-weight-bold">
-                  {{ cs }}{{ formatMoney(category.current) }} ·
-                  {{ share(category.current, totals.current) }}%
+                  {{ cs }}{{ formatMoney(category.current) }}
+                  <span class="comparison-share"
+                    >{{ share(category.current, totals.current) }}%</span
+                  >
                 </td>
                 <td class="text-right">
                   <CategoryComparisonChange :value="category.changePercent" :type="type" />
@@ -113,7 +122,7 @@
 <script setup lang="ts">
 import { t as translate } from '@/i18n'
 const props = defineProps<{ accountId?: string | null }>()
-import { computed, onMounted, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
 import CategoryComparisonChange from './CategoryComparisonChange.vue'
 import CategoryComparisonChart from './CategoryComparisonChart.vue'
@@ -125,7 +134,11 @@ import AppSegmentedControl from '@/components/ui/AppSegmentedControl.vue'
 import AppPeriodNavigation from '@/components/ui/AppPeriodNavigation.vue'
 import CategoryDot from '@/components/CategoryDot.vue'
 import { useAsyncData } from '@/composables/useAsyncData'
-import { fetchJson } from '@/utils/api'
+import { fetchJson, getUser } from '@/utils/api'
+import { localMovementChanges } from '@/composables/pendingTransactions'
+import type { Transaction } from '@/types'
+import { readLocalTransactionSnapshot } from '@/utils/localTransactions'
+import type { CacheEntry } from '@/utils/cache'
 import { todayInput, formatPeriodLabel, toDateInput } from '@/utils/date'
 import { getFirstDayOfWeek, weekStartIndex } from '@/utils/preferences'
 import { useCurrencySymbol, formatMoney } from '@/utils/currency'
@@ -205,10 +218,91 @@ const periodOptions = computed(() =>
   ].map(item => ({ ...item, title: translate(item.title) }))
 )
 const key = () =>
-  `/analytics/category-comparison?mode=${mode.value}&type=${type.value}&weekStart=${getFirstDayOfWeek()}&anchor=${toDateInput(anchor.value)}${props.accountId ? `&accountId=${encodeURIComponent(props.accountId)}` : ''}`
-const { data, loading, error, run } = useAsyncData<Comparison>(
-  signal => fetchJson(`${key()}&today=${todayInput()}`, { signal }),
-  { cacheKey: () => `full-previous:${key()}` }
+  `/analytics/category-comparison?mode=${mode.value}&type=${type.value}&weekStart=${getFirstDayOfWeek()}&anchor=${toDateInput(anchor.value)}&today=${todayInput()}${props.accountId ? `&accountId=${encodeURIComponent(props.accountId)}` : ''}`
+
+async function localComparison(): Promise<CacheEntry<Comparison> | null> {
+  const snapshot = await readLocalTransactionSnapshot()
+  return snapshot && { savedAt: snapshot.savedAt, data: compareRows(snapshot.data.items) }
+}
+
+function compareRows(items: Transaction[]): Comparison {
+  const comparisonMode = mode.value
+  const comparisonType = type.value
+  const accountId = props.accountId
+  const mainId = `main-${getUser()?.id}`
+  const currentStart = toDateInput(anchor.value)
+  const previousStart = toDateInput(anchorFor(offset.value - 1))
+  const fullEnd = anchorFor(offset.value + 1)
+  const previousEnd = toDateInput(new Date(anchor.value.getTime() - 86400000))
+  const fullLastDay = toDateInput(new Date(fullEnd.getTime() - 86400000))
+  const today = todayInput()
+  const currentEnd = today < fullLastDay ? today : fullLastDay
+
+  let earliestDate: string | null = null
+  const groups = new Map<
+    number,
+    { name: string; color: string; current: number; previous: number }
+  >()
+  for (const row of items) {
+    if (row.type !== comparisonType || (accountId && (row.accountId ?? mainId) !== accountId))
+      continue
+    const day = toDateInput(row.date)
+    if (!earliestDate || day < earliestDate) earliestDate = day
+    if (day < previousStart || day > currentEnd || !row.category) continue
+    const group = groups.get(row.categoryId) ?? {
+      name: row.category.name,
+      color: row.category.color || '#5F6368',
+      current: 0,
+      previous: 0
+    }
+    group[day < currentStart ? 'previous' : 'current'] += Math.round(row.amount * 100)
+    groups.set(row.categoryId, group)
+  }
+  const categoryComparison = [...groups.values()]
+    .sort(
+      (a, b) => b.current - a.current || b.previous - a.previous || a.name.localeCompare(b.name)
+    )
+    .map(({ name, color, current, previous }) => ({
+      name,
+      color,
+      current: current / 100,
+      previous: previous / 100,
+      changePercent: previous
+        ? Math.round(((current - previous) / previous) * 10000) / 100
+        : current
+          ? null
+          : 0
+    }))
+  return {
+    mode: comparisonMode,
+    type: comparisonType,
+    anchor: currentStart,
+    earliestDate,
+    partial: currentEnd !== fullLastDay,
+    ranges: {
+      current: { from: currentStart, to: currentEnd },
+      previous: { from: previousStart, to: previousEnd }
+    },
+    categoryComparison
+  }
+}
+
+const {
+  data: confirmedComparison,
+  loading,
+  error,
+  run
+} = useAsyncData<Comparison>(
+  (signal, cacheKey) =>
+    fetchJson(cacheKey?.slice('full-previous:'.length) ?? key(), {
+      signal
+    }),
+  { cacheKey: () => `full-previous:${key()}`, localData: localComparison }
+)
+const data = computed(() =>
+  localMovementChanges.value
+    ? compareRows(localMovementChanges.value.items)
+    : confirmedComparison.value
 )
 const rows = computed(() =>
   data.value?.mode === mode.value &&
@@ -276,14 +370,48 @@ function selectMode(value: unknown) {
   delete query.comparisonOffset
   void router.push({ query })
 }
-watch([key, todayInput], () => {
-  void run()
+const comparisonBody = ref<InstanceType<typeof AppCardBody>>()
+const retainedBodyHeight = ref(0)
+let comparisonRequest = 0
+let changingComparison = false
+
+function releaseUnusedSpace() {
+  const element = comparisonBody.value?.$el
+  const page = document.scrollingElement
+  if (changingComparison || !retainedBodyHeight.value || !element || !page) return
+  // Keep only the height the viewport still needs to avoid clamping its scroll.
+  const remaining = window.scrollY + window.innerHeight - page.scrollHeight
+  retainedBodyHeight.value = Math.max(0, Math.ceil(retainedBodyHeight.value + remaining))
+}
+
+watch(key, async () => {
+  const request = ++comparisonRequest
+  changingComparison = true
+  retainedBodyHeight.value = comparisonBody.value?.$el?.getBoundingClientRect().height ?? 0
+  try {
+    await run()
+    await nextTick()
+  } finally {
+    if (request === comparisonRequest) {
+      changingComparison = false
+      releaseUnusedSpace()
+    }
+  }
 })
 onMounted(() => {
   void run()
+  window.addEventListener('scroll', releaseUnusedSpace, { passive: true })
 })
+onUnmounted(() => window.removeEventListener('scroll', releaseUnusedSpace))
 </script>
 <style scoped>
+.comparison-body {
+  position: relative;
+}
+.comparison-progress {
+  position: absolute;
+  inset: 0 0 auto;
+}
 .comparison-filters {
   display: flex;
   flex-wrap: wrap;
@@ -314,7 +442,7 @@ onMounted(() => {
   align-items: start;
 }
 .comparison-table-container {
-  overflow-x: auto;
+  container-type: inline-size;
   min-width: 0;
 }
 .comparison-chart-container {
@@ -322,8 +450,8 @@ onMounted(() => {
   min-width: 0;
   border-left: 1px solid rgb(var(--v-theme-outline-variant));
 }
-.comparison-table :deep(table) {
-  min-width: 480px;
+.comparison-share::before {
+  content: '· ';
 }
 .comparison-table :deep(td),
 .comparison-table :deep(th) {
@@ -340,6 +468,53 @@ onMounted(() => {
 }
 .comparison-table :deep(tfoot td) {
   border-top: 1px solid rgb(var(--v-theme-outline-variant));
+}
+/* Narrow cards put the name above the three values, keeping the full
+   category name and both percentages available without swiping sideways. */
+@container (max-width: 560px) {
+  .comparison-table :deep(table) {
+    table-layout: fixed;
+    width: 100%;
+  }
+  .comparison-table :deep(tr) {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    align-items: center;
+    padding: 10px 8px;
+    border-bottom: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  }
+  .comparison-table :deep(tr > :is(td, th)) {
+    height: auto !important;
+    border: 0 !important;
+    padding: 0 4px;
+    font-size: min(14px, 4cqi);
+    line-height: 1.45;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .comparison-table :deep(tr > th:first-child) {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px !important;
+    overflow: hidden;
+  }
+  .comparison-table :deep(tr > td:first-child) {
+    grid-column: 1 / -1;
+    padding-bottom: 4px;
+  }
+  .comparison-table :deep(tr > td:not(:first-child)) {
+    white-space: nowrap;
+    font-size: min(14px, 3.7cqi);
+  }
+  .comparison-share {
+    display: block;
+    font-weight: normal;
+    opacity: 0.8;
+  }
+  .comparison-share::before {
+    content: none;
+  }
 }
 @media (max-width: 959px) {
   .comparison-content {

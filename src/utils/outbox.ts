@@ -1,12 +1,19 @@
+import { stageBackground, cancelBackground } from './backgroundSync'
+import { getTimeZone } from './calendar'
+import type { SyncJob } from './syncJob'
+import { replay, newerMovement } from './replay'
 import { requiresEditStamp } from './editStamp'
 import { ref } from 'vue'
 import { normalizeTransactionBody } from './transactionTypes'
 import { ensurePersistentStorage } from './storagePersistence'
+import { categoryReferences, localCategoryId, remapCategory } from './categoryDependencies'
 
 const KEY = 'porkex_outbox'
 const STORAGE_LOCK = 'porkex-outbox-storage'
 
 export interface QueuedMutation {
+  deferredMovementEdit?: string
+  timeZone?: string
   id: string
   userId: number
   method: string
@@ -54,6 +61,8 @@ function readAll(): StoredMutation[] {
         typeof item.method === 'string' &&
         typeof item.path === 'string' &&
         (item.body === null || typeof item.body === 'string') &&
+        (item.deferredMovementEdit === undefined ||
+          typeof item.deferredMovementEdit === 'string') &&
         Number.isFinite(item.createdAt) &&
         Number.isFinite(item.attempts) &&
         (item.userId === undefined || Number.isInteger(item.userId)) &&
@@ -68,13 +77,14 @@ function readAll(): StoredMutation[] {
   }))
 }
 
-function writeAll(items: StoredMutation[]) {
+async function writeAll(items: StoredMutation[]) {
   try {
     localStorage.setItem(KEY, JSON.stringify(items))
   } catch {
     throw new Error('Could not save the change on this device. Keep this form open and try again.')
   }
   refreshPendingCount()
+  await stageBackground()
 }
 
 export function ownedPending(userId: number) {
@@ -135,7 +145,18 @@ export async function enqueue(mutation: NewMutation) {
   await withOutboxLock(STORAGE_LOCK, async () => {
     const items = readAll()
     if (items.some(item => item.id === mutation.id)) return
-    writeAll([
+    const references = categoryReferences(mutation)
+    for (const id of references) {
+      const mine = items.filter(item => item.userId === mutation.userId)
+      if (
+        !mine.some(item => isCategoryCreate(item) && localCategoryId(item.id) === id) ||
+        mine.some(item => item.method === 'DELETE' && item.path === `/categories/${id}`)
+      )
+        throw new Error('This category changed. Select the category again.')
+      if (mutation.method === 'DELETE' && hasCategoryDependents(mine, id))
+        throw new Error('Move or discard the changes using this category before deleting it.')
+    }
+    await writeAll([
       ...items,
       {
         ...mutation,
@@ -154,7 +175,7 @@ export function hasLegacyOutbox(): boolean {
 /** Only call after the server has verified the account that owned the old session. */
 export async function claimLegacyOutbox(userId: number) {
   await withOutboxLock(STORAGE_LOCK, async () => {
-    writeAll(
+    await writeAll(
       readAll().map(item =>
         item.userId === undefined ? { ...item, userId, status: item.status ?? 'pending' } : item
       )
@@ -162,10 +183,97 @@ export async function claimLegacyOutbox(userId: number) {
   })
 }
 
-async function updateItem(id: string, update: (item: StoredMutation) => StoredMutation | null) {
+async function updateItem(
+  id: string,
+  update: (item: StoredMutation) => StoredMutation | null,
+  revising = false
+) {
   await withOutboxLock(STORAGE_LOCK, async () => {
-    writeAll(readAll().flatMap(item => (item.id === id ? (update(item) ?? []) : item)))
+    const items = readAll().flatMap(item => (item.id === id ? (update(item) ?? []) : item))
+    const revised = revising && items.find(item => item.id === id)
+    if (revised) {
+      // An older draft may now use a category created later. Only its creation is a prerequisite.
+      for (const reference of categoryReferences(revised)) {
+        const creation = items.find(
+          item =>
+            item.userId === revised.userId &&
+            isCategoryCreate(item) &&
+            localCategoryId(item.id) === reference
+        )
+        if (!creation) throw new Error('This category changed. Select the category again.')
+        if (items.indexOf(creation) > items.indexOf(revised)) {
+          items.splice(items.indexOf(creation), 1)
+          items.splice(items.indexOf(revised), 0, creation)
+        }
+      }
+    }
+    await writeAll(items)
   })
+}
+
+function isCategoryCreate(item: Pick<QueuedMutation, 'method' | 'path'>) {
+  return item.method === 'POST' && item.path === '/categories'
+}
+
+function hasCategoryDependents(items: StoredMutation[], id: number) {
+  return items.some(
+    item =>
+      item.path !== '/categories/order' &&
+      item.path !== `/categories/${id}` &&
+      categoryReferences(item).includes(id)
+  )
+}
+
+/** Commit the ID substitution and removal as a single queue change, even across tabs. */
+export async function settleCategory(id: string, response: Response) {
+  const data = await response
+    .clone()
+    .json()
+    .catch(() => null)
+  const serverId = data?.id
+  const localId = localCategoryId(id)
+  return withOutboxLock(STORAGE_LOCK, async () => {
+    const items = readAll()
+    const creation = items.find(item => item.id === id && isCategoryCreate(item))
+    if (!creation) return true
+    const userId = creation.userId
+    const mine = items.filter(item => item.userId === userId)
+    if (!response.ok && !mine.some(item => categoryReferences(item).includes(localId))) {
+      await writeAll(items.filter(item => item !== creation))
+      return true
+    }
+    if (!response.ok || !Number.isSafeInteger(serverId) || serverId <= 0) {
+      creation.status = 'blocked'
+      creation.lastError =
+        data?.error || 'The server did not return the category ID. Retry to finish syncing.'
+      if (!response.ok) creation.outcome = 'rejected'
+      await writeAll(items)
+      return false
+    }
+    await writeAll(
+      items
+        .filter(item => item !== creation)
+        .map(item => (item.userId === userId ? remapCategory(item, localId, serverId) : item))
+    )
+    if (currentUserId === userId)
+      window.dispatchEvent(
+        new CustomEvent('porkex-category-resolved', { detail: { localId, serverId } })
+      )
+    return true
+  })
+}
+
+/** The caller holds the account send lock and has received a definitive response. */
+export function blockNewerEdit(id: string) {
+  return updateItem(id, item => ({
+    ...item,
+    status: 'blocked',
+    outcome: 'rejected',
+    lastError: newerMovement
+  }))
+}
+export function settleInitialWrite(id: string) {
+  return updateItem(id, () => null)
 }
 
 export async function retryFirstBlocked() {
@@ -229,7 +337,7 @@ export async function retryFirstBlocked() {
         status: 'pending',
         lastError: undefined
       })
-      writeAll(remaining)
+      await writeAll(remaining)
     })
     lastFlushError.value = ''
   })
@@ -247,6 +355,7 @@ export async function discardFirstBlocked() {
 export async function clearOutbox() {
   await withOutboxLock(STORAGE_LOCK, async () => {
     localStorage.removeItem(KEY)
+    cancelBackground()
     pendingCount.value = 0
     firstBlockedMutation.value = null
     lastFlushError.value = ''
@@ -260,76 +369,20 @@ export async function drainOutbox(
   canSend: () => boolean = () => true,
   maxSent = Infinity
 ): Promise<FlushResult> {
-  let sent = 0
-  while (canSend()) {
-    const item = readAll().find(mutation => mutation.userId === userId) as
-      | QueuedMutation
-      | undefined
-    if (!item) {
-      lastFlushError.value = ''
-      return { sent, stopped: 'empty' }
-    }
-    if (sent >= maxSent) return { sent, stopped: 'more' }
-    if (item.status === 'blocked') {
-      refreshPendingCount()
-      return { sent, stopped: 'blocked' }
-    }
-    let response: Response
-    try {
-      sendingId.value = item.id
-      response = await send(item)
-    } catch {
-      lastFlushError.value = 'Could not reach the server. Your pending changes are still saved.'
-      await updateItem(item.id, stored => ({
-        ...stored,
-        attempts: stored.attempts + 1,
-        outcome: 'unknown',
-        lastError: lastFlushError.value
-      }))
-      return { sent, stopped: canSend() ? 'network' : 'session' }
-    } finally {
-      sendingId.value = null
-    }
-    if (response.ok || (item.method === 'DELETE' && response.status === 404)) {
-      await updateItem(item.id, () => null)
-      sent += 1
-      continue
-    }
-    if (response.status === 401) {
-      lastFlushError.value = 'Sign in to the same account to send your saved changes.'
-      await updateItem(item.id, stored => ({
-        ...stored,
-        attempts: stored.attempts + 1,
-        lastError: lastFlushError.value
-      }))
-      return { sent, stopped: 'auth' }
-    }
-    if (
-      response.status >= 400 &&
-      response.status < 500 &&
-      ![408, 425, 429].includes(response.status)
-    ) {
-      const data = (await response.json().catch(() => null)) as { error?: string } | null
-      const message = data?.error || `The server rejected a pending change (${response.status}).`
-      await updateItem(item.id, stored => ({
-        ...stored,
-        attempts: stored.attempts + 1,
-        status: 'blocked',
-        outcome: stored.outcome === 'unknown' ? 'unknown' : 'rejected',
-        lastError: message
-      }))
-      return { sent, stopped: 'blocked' }
-    }
-    lastFlushError.value = 'The server could not save a change yet. It remains on this device.'
-    await updateItem(item.id, stored => ({
-      ...stored,
-      attempts: stored.attempts + 1,
-      outcome: 'unknown',
-      lastError: lastFlushError.value
-    }))
-    return { sent, stopped: 'server' }
-  }
-  return { sent, stopped: 'session' }
+  const result = await replay(
+    {
+      next: () => readAll().find(item => item.userId === userId) as QueuedMutation | undefined,
+      update: (id, fn) => updateItem(id, item => fn(item as QueuedMutation)),
+      settleCategory,
+      sendingId,
+      lastFlushError
+    },
+    send,
+    canSend,
+    maxSent
+  )
+  if (result.stopped === 'blocked') refreshPendingCount()
+  return result
 }
 
 /** Queue edits must never change a payload that may already have reached the server. */
@@ -337,21 +390,49 @@ export async function revisePending(id: string, body: string) {
   const userId = currentUserId
   if (userId === null) throw new Error('Sign in to manage pending changes.')
   await withSendLock(userId, () =>
-    updateItem(id, item => {
-      if (item.userId !== currentUserId || item.userId !== userId)
-        throw new Error('The session changed.')
-      if (item.outcome === 'unknown' || (item.attempts > 0 && item.outcome !== 'rejected'))
-        throw new Error('Retry the original change before editing: its outcome is unknown.')
-      if (item.method === 'DELETE') throw new Error('Deletions cannot be edited.')
-      if (requiresEditStamp(item.method, item.path) && body !== item.body) {
-        body = JSON.stringify({
-          ...JSON.parse(body),
-          mutationId: crypto.randomUUID(),
-          editedAt: new Date().toISOString()
-        })
-      }
-      return { ...item, body, status: 'pending', lastError: undefined }
-    })
+    updateItem(
+      id,
+      item => {
+        if (item.userId !== currentUserId || item.userId !== userId)
+          throw new Error('The session changed.')
+        if (item.outcome === 'unknown' || (item.attempts > 0 && item.outcome !== 'rejected')) {
+          if (
+            item.method !== 'POST' ||
+            item.path !== '/transactions' ||
+            !JSON.parse(item.body ?? '{}').clientId
+          )
+            throw new Error('Retry the original change before editing: its outcome is unknown.')
+          return {
+            ...item,
+            deferredMovementEdit: JSON.stringify({
+              ...JSON.parse(body),
+              mutationId: crypto.randomUUID(),
+              editedAt: new Date().toISOString()
+            })
+          }
+        }
+        if (item.method === 'DELETE') throw new Error('Deletions cannot be edited.')
+        const restamped =
+          requiresEditStamp(item.method, item.path) &&
+          (body !== item.body || item.lastError === newerMovement)
+        if (restamped) {
+          body = JSON.stringify({
+            ...JSON.parse(body),
+            mutationId: crypto.randomUUID(),
+            editedAt: new Date().toISOString()
+          })
+        }
+        return {
+          ...item,
+          body,
+          deferredMovementEdit: undefined,
+          ...(restamped && item.timeZone ? { timeZone: getTimeZone() } : {}),
+          status: 'pending',
+          lastError: undefined
+        }
+      },
+      true
+    )
   )
 }
 
@@ -369,7 +450,7 @@ export async function retryPending(id: string) {
 }
 
 /** Keep later operations in place: their references must be resolved explicitly. */
-export async function discardPending(id: string) {
+export async function discardPending(id: string, unsentOnly = false) {
   const userId = currentUserId
   if (userId === null) return
   await withSendLock(userId, async () => {
@@ -377,7 +458,33 @@ export async function discardPending(id: string) {
       if (currentUserId !== userId) throw new Error('The session changed.')
       const all = readAll()
       const item = all.find(value => value.id === id && value.userId === userId)
+      if (unsentOnly && (!item || item.attempts || item.outcome === 'unknown'))
+        throw new Error('This category changed. Select the category again.')
       if (!item) return
+      if (isCategoryCreate(item)) {
+        const localId = localCategoryId(item.id)
+        if (
+          hasCategoryDependents(
+            all.filter(value => value.userId === userId),
+            localId
+          )
+        )
+          throw new Error('Move or discard the changes using this category before deleting it.')
+        await writeAll(
+          all.filter(value => {
+            if (value.userId !== userId) return true
+            if (value === item || value.path === `/categories/${localId}`) return false
+            if (value.path === '/categories/order' && categoryReferences(value).includes(localId)) {
+              const payload = JSON.parse(value.body!)
+              payload.ids = payload.ids.filter((id: number) => id !== localId)
+              if (!payload.ids.length) return false
+              value.body = JSON.stringify(payload)
+            }
+            return true
+          })
+        )
+        return
+      }
       let body: Record<string, unknown> = {}
       try {
         body = item.body ? JSON.parse(item.body) : {}
@@ -403,7 +510,7 @@ export async function discardPending(id: string) {
         )
       )
         throw new Error('Discard dependent changes first, then discard this creation.')
-      writeAll(all.filter(value => value !== item))
+      await writeAll(all.filter(value => value !== item))
     })
   })
 }
@@ -422,4 +529,38 @@ if (typeof window !== 'undefined') {
   window.addEventListener('storage', event => {
     if (event.key === KEY || event.key === null) refreshPendingCount()
   })
+}
+
+/** The send, scheduled-delete and storage locks are held by the caller. */
+export async function acceptBackground(job: SyncJob, applyCopy: () => Promise<boolean>) {
+  const rows = readAll()
+  const originals = new Map(job.original.map(item => [item.id, item]))
+  const scheduled = new Set(job.scheduled.map(item => item.id))
+  for (const op of job.original) {
+    if (scheduled.has(op.id)) continue
+    const stored = rows.find(row => row.userId === job.userId && row.id === op.id)
+    if (
+      !stored ||
+      stored.body !== op.body ||
+      stored.path !== op.path ||
+      stored.method !== op.method ||
+      stored.deferredMovementEdit !== op.deferredMovementEdit ||
+      stored.status !== op.status
+    )
+      return false
+  }
+  if (!(await applyCopy())) return false
+  let kept = rows.filter(item => item.userId !== job.userId || !originals.has(item.id))
+  for (const [localId, serverId] of job.mappings ?? []) {
+    kept = kept.map(item =>
+      item.userId === job.userId ? remapCategory(item, localId, serverId) : item
+    )
+  }
+  await writeAll([...job.queue, ...kept])
+  for (const [localId, serverId] of job.mappings ?? [])
+    window.dispatchEvent(
+      new CustomEvent('porkex-category-resolved', { detail: { localId, serverId } })
+    )
+  if (!firstBlockedMutation.value) lastFlushError.value = ''
+  return true
 }

@@ -340,3 +340,29 @@ it.each([
   expect(saved.editedAt).toBeTruthy()
   expect(ownedPending(1)[0]!.status).toBe('pending')
 })
+
+it('keeps the original create payload and durably follows it with the local edit', async () => {
+  const original = '{"clientId":"movement-a","amount":10}'
+  await enqueue(item({ body: original, outcome: 'unknown' }))
+  await revisePending('a', '{"clientId":"movement-a","amount":20}')
+  expect(ownedPending(1)[0]?.body).toBe(original)
+  await drainOutbox(
+    1,
+    async write => {
+      expect(write.body).toBe(original)
+      return Response.json({ id: 7, amount: 10, accountId: 'main-1', type: 'Expense' })
+    },
+    () => true,
+    1
+  )
+  const followup = ownedPending(1)[0]!
+  expect(followup).toMatchObject({ path: '/transactions/7', method: 'PUT', attempts: 0 })
+  expect(JSON.parse(followup.body!)).toMatchObject({
+    amount: 20,
+    mutationId: expect.any(String),
+    editedAt: expect.any(String),
+    previousTransaction: { amount: 10, accountId: 'main-1', type: 'Expense' }
+  })
+  await flushOutbox(async () => response())
+  expect(ownedPending(1)).toEqual([])
+})

@@ -10,7 +10,13 @@
       padding="12"
     />
     <v-row v-else>
-      <v-col v-for="goal in goals" :key="goal.id" cols="12" md="6">
+      <v-col
+        v-for="(goal, index) in orderedGoals"
+        :key="goal.id"
+        :data-goal-card="goal.id"
+        cols="12"
+        md="6"
+      >
         <AppCard class="fill-height goal-card">
           <AppCardBody>
             <AppEntityHeader
@@ -18,8 +24,18 @@
               :icon="mdiBullseyeArrow"
               color="primary"
               class="mb-3"
-              ><template #actions
-                ><AppIconButton
+              stack-actions
+              ><template #actions>
+                <AppDragHandle
+                  :label="translate('Reorder {0}; arrow keys move it', { 0: goal.name })"
+                  :disabled="orderedGoals.length < 2"
+                  @pointerdown="startDrag($event, goal.id)"
+                  @keydown.up.prevent="move(index, -1)"
+                  @keydown.down.prevent="move(index, 1)"
+                  @keydown.left.prevent="move(index, -1)"
+                  @keydown.right.prevent="move(index, 1)"
+                  @keydown.esc="cancelDrag" />
+                <AppIconButton
                   :icon="mdiPencilOutline"
                   :label="translate('Edit {0}', { 0: goal.name })"
                   color="primary"
@@ -36,7 +52,7 @@
                 >{{ translate('of') }} {{ cs }}{{ formatMoney(goal.targetAmount || 0) }}</span
               >
             </div>
-            <PendingBalance :account="goal" class="mb-2" />
+            <PendingBalance :account="goal" :show-expected="false" class="mb-2" />
             <v-progress-linear
               :model-value="Math.min(100, (goal.balance / (goal.targetAmount || 1)) * 100)"
               color="primary"
@@ -92,6 +108,7 @@
         />
         <AppMoneyField
           v-model="form.targetAmount"
+          autofocus
           :label="translate('Target amount')"
           :error-messages="
             editing && Number(form.targetAmount) < editing.balance
@@ -149,7 +166,9 @@ defineOptions({ inheritAttrs: false })
 import { computed, onMounted, ref, watch } from 'vue'
 import { mdiPlus, mdiMinus, mdiPencilOutline, mdiDeleteOutline, mdiBullseyeArrow } from '@mdi/js'
 import type { Account } from '@/types'
-import { useAccounts } from '@/composables/useAccounts'
+import { useReorderableList } from '@/composables/useReorderableList'
+import AppDragHandle from './ui/AppDragHandle.vue'
+import { saveAccountOrder, useAccounts } from '@/composables/useAccounts'
 import { useUnsavedChanges } from '@/composables/useUnsavedChanges'
 import { createEditStamp } from '@/utils/editStamp'
 import { api, isQueuedResponse } from '@/utils/api'
@@ -177,10 +196,34 @@ const {
 const activeAccounts = computed(() =>
   accounts.value.filter(account => !account.isGoal && !account.archived)
 )
-const goals = computed(() => accounts.value.filter(account => account.isGoal && !account.archived))
+const goals = computed(() =>
+  accounts.value
+    .filter(account => account.isGoal && !account.archived)
+    .map(goal => ({ ...goal, balance: goal.projectedBalance ?? goal.balance }))
+)
 const run = load
 const cs = useCurrencySymbol()
 const { showSnack } = useSnackbar()
+const {
+  ordered: orderedGoals,
+  startDrag,
+  move,
+  cancelDrag
+} = useReorderableList({
+  attribute: 'data-goal-card',
+  busy: () => false,
+  source: () => goals.value,
+  async save(rows) {
+    try {
+      saveAccountOrder(
+        rows.map(row => row.id),
+        { goals: true }
+      )
+    } catch {
+      showSnack('Could not save the goal order on this device.', 'error')
+    }
+  }
+})
 const dialog = ref(false),
   editing = ref<Account | null>(null),
   deleting = ref<Account | null>(null),
@@ -235,14 +278,10 @@ async function send(path: string, method: string, body?: unknown) {
   try {
     const res = await api(path, { method, ...(body ? { body: JSON.stringify(body) } : {}) })
     if (!res.ok) throw new Error((await res.json()).error)
-    showSnack(
-      isQueuedResponse(res)
-        ? 'Goal change saved on this device. Pending synchronization.'
-        : 'Goal saved.'
-    )
+    if (!isQueuedResponse(res)) showSnack('Goal saved.')
     dialog.value = false
     deleting.value = null
-    await load()
+    if (!isQueuedResponse(res)) void load()
   } catch (e) {
     error.value = (e as Error).message
   } finally {

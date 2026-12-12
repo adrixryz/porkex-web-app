@@ -1,5 +1,6 @@
 <template>
   <AppSelect
+    v-model="selection"
     item-title="name"
     item-value="id"
     :label="translate('Category')"
@@ -25,6 +26,14 @@ import AppSelect from '@/components/ui/AppSelect.vue'
 import CategoryDot from '@/components/CategoryDot.vue'
 
 import { useCategoryOrder } from '@/composables/useCategoryOrder'
+import { onMounted, onUnmounted } from 'vue'
+const selection = defineModel<number | null>()
+function resolveSelection(event: Event) {
+  const { localId, serverId } = (event as CustomEvent).detail
+  if (selection.value === localId) selection.value = serverId
+}
+onMounted(() => window.addEventListener('porkex-category-resolved', resolveSelection))
+onUnmounted(() => window.removeEventListener('porkex-category-resolved', resolveSelection))
 const props = defineProps<{
   items?: {
     id?: number

@@ -65,12 +65,10 @@ import AppDialog from './ui/AppDialog.vue'
 import TransactionDialog from './TransactionDialog.vue'
 import TransferDialog from './TransferDialog.vue'
 import FavoritesPanel from './FavoritesPanel.vue'
-import { useSnackbar } from '@/composables/useSnackbar'
-import { mutationFeedback } from '@/utils/mutationFeedback'
+import { notifyMutation } from '@/utils/mutationFeedback'
 
 defineProps<{ defaultAccountId?: string }>()
 const emit = defineEmits<{ saved: [] }>()
-const { showSnack } = useSnackbar()
 const movementOpen = ref(false)
 const movementType = ref<'Expense' | 'Income'>('Expense')
 const favoritesOpen = ref(false)
@@ -81,7 +79,7 @@ function openMovement(type: 'Expense' | 'Income') {
   movementOpen.value = true
 }
 function movementSaved({ queued, superseded }: { queued: boolean; superseded?: boolean }) {
-  showSnack(...mutationFeedback(queued, 'Transaction saved!', superseded))
+  notifyMutation(queued, 'Transaction saved!', superseded)
   emit('saved')
 }
 </script>

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vite-plus/test'
 import { defineComponent, h, type Ref } from 'vue'
 import { enableAutoUnmount, mount } from '@vue/test-utils'
-import { useAccounts } from './useAccounts'
+import { saveAccountOrder, useAccounts } from './useAccounts'
 import { fetchJson } from '@/utils/api'
 import { refreshPendingCount } from '@/utils/outbox'
 import type { Account } from '@/types'
@@ -14,6 +14,7 @@ const scheduledPreview = scheduledDeletionMutations as Ref<typeof scheduledDelet
 
 vi.mock('@/utils/api', () => ({
   fetchJson: vi.fn(),
+  USER_CHANGE_EVENT: 'porkex-user-change',
   getUser: () => ({ id: 1 }),
   getSessionIdentity: () => 'account-test'
 }))
@@ -64,6 +65,22 @@ beforeEach(() => {
   localStorage.clear()
   scheduledPreview.value = []
   vi.mocked(fetchJson).mockReset()
+})
+
+it('pins Main before custom account orders and keeps goals last', async () => {
+  vi.mocked(fetchJson).mockResolvedValue([
+    account('goal', 0, true),
+    account('cash', 10),
+    { ...account('main-1', 20), isMain: true },
+    account('bank', 30)
+  ])
+  saveAccountOrder(['bank', 'main-1', 'cash'])
+  const { query } = consumer(true)
+  await query.run()
+  const ids = () => query.accounts.value.map(row => row.id)
+  expect(ids()).toEqual(['main-1', 'bank', 'cash', 'goal'])
+  saveAccountOrder(['cash', 'bank'])
+  expect(ids()).toEqual(['main-1', 'cash', 'bank', 'goal'])
 })
 
 it('retains account Total exclusion across pending edits without changing its balance', async () => {
@@ -290,4 +307,31 @@ it('does not invent a balance after a movement response is lost', async () => {
   })
   expect(query.accounts.value[0]!.projectedBalance).toBeUndefined()
   expect(query.accounts.value[1]!.projectedBalance).toBe(100)
+})
+
+it('estimates from an older balance even after failed delivery attempts, once per client ID', async () => {
+  vi.mocked(fetchJson).mockResolvedValue([account('cash', 50), account('bank', 100)])
+  const { query } = consumer()
+  await query.run()
+  pending(
+    'POST',
+    {
+      accountId: 'cash',
+      type: 'Expense',
+      amount: '12.34',
+      clientId: 'expense',
+      date: '2026-11-17'
+    },
+    '/transactions',
+    {
+      outcome: 'unknown',
+      attempts: 2,
+      createdAt: query.savedAt.value + 1
+    }
+  )
+  const [first] = JSON.parse(localStorage.getItem('porkex_outbox')!)
+  localStorage.setItem('porkex_outbox', JSON.stringify([first, { ...first, id: 'copy' }]))
+  refreshPendingCount()
+  expect(query.accounts.value.map(row => row.projectedBalance)).toEqual([37.66, 100])
+  expect(query.data.value[0]!.balance).toBe(50)
 })

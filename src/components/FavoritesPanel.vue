@@ -80,7 +80,7 @@
     :draft="selected"
     :favorite="editing ? selected : undefined"
     :favorite-mode="editing"
-    @saved="load"
+    @saved="!$event.queued && load()"
   />
   <AppConfirmDialog
     :model-value="!!deleting"
@@ -93,6 +93,7 @@
   >
 </template>
 <script setup lang="ts">
+import { useProjectedCategories } from '@/composables/useProjectedCatalog'
 import { t as translate } from '@/i18n'
 defineOptions({ inheritAttrs: false })
 import { onMounted, ref } from 'vue'
@@ -104,7 +105,7 @@ import CategoryDot from './CategoryDot.vue'
 import AppEmptyState from './ui/AppEmptyState.vue'
 import { usePendingCatalog } from '@/composables/usePendingCatalog'
 import { useAsyncData } from '@/composables/useAsyncData'
-import { api, fetchJson } from '@/utils/api'
+import { api, fetchJson, isQueuedResponse } from '@/utils/api'
 import TransactionDialog from './TransactionDialog.vue'
 import AppCard from './ui/AppCard.vue'
 import AppCardBody from './ui/AppCardBody.vue'
@@ -114,7 +115,7 @@ import AppConfirmDialog from './ui/AppConfirmDialog.vue'
 defineProps<{ manage?: boolean; embedded?: boolean }>()
 const cs = useCurrencySymbol()
 const { accounts, run: loadAccounts } = useAccounts()
-const { data: categories, run: loadCategories } = useAsyncData<Category[]>(
+const { data: confirmedCategories, run: loadCategories } = useAsyncData<Category[]>(
   signal => fetchJson('/categories', { signal }),
   [],
   { cacheKey: '/categories' }
@@ -126,6 +127,7 @@ const {
 } = useAsyncData<Favorite[]>(signal => fetchJson('/favorites', { signal }), [], {
   cacheKey: '/favorites'
 })
+const categories = useProjectedCategories(confirmedCategories)
 const favorites = usePendingCatalog<Favorite>(savedFavorites, '/favorites', body => ({
   id: String(body.id),
   name: String(body.name),
@@ -160,7 +162,7 @@ async function remove() {
     const res = await api(`/favorites/${deleting.value.id}`, { method: 'DELETE' })
     if (!res.ok) throw new Error((await res.json()).error)
     deleting.value = null
-    await load()
+    if (!isQueuedResponse(res)) void load()
   } catch (e) {
     error.value = (e as Error).message
   } finally {

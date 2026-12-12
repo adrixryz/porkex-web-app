@@ -150,7 +150,8 @@ const errors: Record<string, string> = {
   'Not found.': 'No encontrado.',
   'Nothing to update.': 'No hay cambios para actualizar.',
   'Password change failed.': 'No se pudo cambiar la contraseña.',
-  'Period must be WEEK, MONTH or YEAR.': 'El período debe ser semanal, mensual o anual.',
+  'Period must be DAY, WEEK, MONTH or YEAR.':
+    'El período debe ser diario, semanal, mensual o anual.',
   'Preview the file before importing.': 'Previsualiza el archivo antes de importarlo.',
   'Profile update failed.': 'No se pudo actualizar el perfil.',
   'Provide a valid amount, category of the same type, optional comment and 0–5 tags.':

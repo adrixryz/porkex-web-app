@@ -205,6 +205,9 @@ import {
 import { Chart, Line } from 'vue-chartjs'
 import AmountStepper from '@/components/AmountStepper.vue'
 import { fetchJson } from '@/utils/api'
+import { readLocalTransactionSnapshot } from '@/utils/localTransactions'
+import { localMovementChanges } from '@/composables/pendingTransactions'
+import { calculateLocalAnalytics } from '@/utils/localAnalytics'
 import { useAsyncData } from '@/composables/useAsyncData'
 import { useRoute, useRouter } from 'vue-router'
 import type { AnalyticsResponse } from '@/types'
@@ -281,24 +284,54 @@ const EMPTY_ANALYTICS: AnalyticsResponse = {
 // `today` anchors every "this month"/"last month"/trend window to the user's
 // own calendar day: the backend does the math in UTC but starts from this day,
 // so a device west of UTC no longer rolls over in the middle of the evening.
-const analyticsUrl = () =>
-  `/analytics?months=${months.value}&days=${trendDays.value}&today=${todayInput()}${accountQuery()}`
+const analyticsKey = () =>
+  `/analytics?months=${months.value}&days=${trendDays.value}${accountQuery()}&today=${todayInput()}`
+
+async function localAnalytics() {
+  const today = todayInput()
+  const selectedMonths = months.value
+  const selectedDays = trendDays.value
+  const accountId = accountFilter.value
+  const snapshot = await readLocalTransactionSnapshot()
+  if (!snapshot?.data.ledger) return null
+  const data = calculateLocalAnalytics(
+    snapshot.data.items,
+    snapshot.data.ledger,
+    today,
+    selectedMonths,
+    selectedDays,
+    accountId
+  )
+  return data ? { savedAt: snapshot.savedAt, data } : null
+}
 
 const {
-  data: analytics,
+  data: confirmedAnalytics,
   loading,
   hasLoaded,
   error: analyticsError,
   run: fetchAnalytics
 } = useAsyncData<AnalyticsResponse>(
-  signal => fetchJson<AnalyticsResponse>(analyticsUrl(), { signal }),
+  (signal, key) => fetchJson<AnalyticsResponse>(key ?? analyticsKey(), { signal }),
   EMPTY_ANALYTICS,
-  // The range lives in the URL, so each combination is its own cache entry.
-  // `today` is only in the request, not the cache key: yesterday's numbers are
-  // still worth showing offline, and they show under the stale banner.
-  { cacheKey: () => `/analytics?months=${months.value}&days=${trendDays.value}${accountQuery()}` }
+  // Never reuse the previous financial day's rolling window after midnight.
+  { cacheKey: analyticsKey, localData: localAnalytics }
 )
 
+const analytics = computed(() => {
+  const changes = localMovementChanges.value
+  if (!changes?.ledger) return confirmedAnalytics.value
+  return (
+    calculateLocalAnalytics(
+      changes.items,
+      changes.ledger,
+      todayInput(),
+      months.value,
+      trendDays.value,
+      accountFilter.value
+    ) ?? confirmedAnalytics.value
+  )
+})
 const monthlyData = computed(() => analytics.value.monthlyData)
 const trendData = computed(() => analytics.value.trendData)
 const topCategories = computed(() => analytics.value.topCategories)
@@ -588,7 +621,7 @@ watch(
     if (!hydrating) void restoreRange()
   }
 )
-watch(accountFilter, () => {
+watch([accountFilter, todayInput], () => {
   if (!hydrating) void loadAnalytics()
 })
 onMounted(restoreRange)

@@ -4,9 +4,247 @@ import { test, expect } from '@playwright/test'
 import { expectIncomeExpenseChart } from './charts'
 import { readFile } from 'node:fs/promises'
 
+test('local workspace survives a cold API, loads all views and replays each change once', async ({
+  page
+}, info) => {
+  test.setTimeout(120_000)
+  const registration = await page.request.post('/auth/register', {
+    data: {
+      name: 'Local owner',
+      email: `local-${info.project.name}@example.test`,
+      password: 'secret123'
+    }
+  })
+  expect(registration.status()).toBe(201)
+  const { user, token } = await registration.json()
+  const headers = { Authorization: `Bearer ${token}`, 'X-Porkex-Time-Zone': 'America/Lima' }
+  expect(
+    (
+      await page.request.put(`/api/accounts/main-${user.id}`, {
+        headers,
+        data: { openingBalance: 100, mutationId: randomUUID(), editedAt: new Date().toISOString() }
+      })
+    ).status()
+  ).toBe(200)
+  const cash = randomUUID()
+  expect(
+    (
+      await page.request.post('/api/accounts', {
+        headers,
+        data: { id: cash, name: 'Cash', openingBalance: 30 }
+      })
+    ).status()
+  ).toBe(201)
+  const categories = await (await page.request.get('/api/categories', { headers })).json()
+  const category = categories.find((item: { type: string }) => item.type === 'Expense')
+  const income = categories.find((item: { type: string }) => item.type === 'Income')
+  expect(
+    (
+      await page.request.post('/api/transactions', {
+        headers,
+        data: {
+          clientId: randomUUID(),
+          accountId: cash,
+          amount: 10,
+          categoryId: category.id,
+          type: 'Expense',
+          comment: 'Cash purchase'
+        }
+      })
+    ).status()
+  ).toBe(201)
+  await page.addInitScript(
+    ({ token, user }) => {
+      localStorage.setItem('porkex_token', token)
+      localStorage.setItem('porkex_user', JSON.stringify(user))
+    },
+    { token, user }
+  )
+  const panel = page.getByRole('dialog', { name: 'Pending Changes' })
+  const openPanel = () => page.getByRole('button', { name: 'Pending Changes', exact: true }).click()
+  const count = () =>
+    page.evaluate(() => JSON.parse(localStorage.getItem('porkex_outbox') || '[]').length)
+  const balance = page.locator('.dashboard-total')
+  const comment = 'Local groceries'
+  const salary = 'Local salary'
+  const vacation = 'Local vacation'
+  const remote = 'Server purchase'
+  const purchase = page.getByText(comment, { exact: true })
+  const existing = page.getByText('Cash purchase', { exact: true })
+  const errors: string[] = []
+  page.on('pageerror', error => errors.push(error.message))
+  page.on('console', message => {
+    // Vue catches component setup errors and logs them instead of raising pageerror.
+    if (message.type() === 'error' && /^(Reference|Type|Range|Syntax)Error:/.test(message.text()))
+      errors.push(message.text())
+  })
+  await page.goto('/')
+  await expect(balance).toHaveText('$120.00')
+  await openPanel()
+  await expect(panel).toContainText('Offline data ready')
+
+  // The phone still has internet. Hold every API response until the UI saves,
+  // then return proxy failures while changing views and reloading the PWA.
+  let release!: () => void
+  const cold = new Promise<void>(resolve => {
+    release = resolve
+  })
+  let requests = 0
+  let probes = 0
+  await page.route('**/api/**', async route => {
+    requests++
+    if (route.request().url().endsWith('/api/profile')) probes++
+    await cold
+    await route.fulfill({ status: 503, json: { error: 'Backend unavailable' } })
+  })
+  try {
+    await page.reload()
+    await expect(balance).toHaveText('$120.00')
+    await expect(existing).toBeVisible()
+    await expect.poll(() => requests).toBeGreaterThan(0)
+    const addMovement = async (
+      type: 'Expense' | 'Income',
+      name: string,
+      amount: string,
+      label: string
+    ) => {
+      await quickAction(page, type)
+      const dialog = page.getByRole('dialog')
+      await dialog.getByLabel('Amount', { exact: true }).fill(amount)
+      await dialog.getByLabel('Comment (optional)', { exact: true }).fill(label)
+      await dialog.locator('.v-select').filter({ hasText: 'Category' }).click()
+      await page.getByRole('option', { name, exact: true }).click()
+      await dialog.getByRole('button', { name: 'Save', exact: true }).click()
+      await expect(dialog).not.toBeVisible({ timeout: 2500 })
+    }
+    await addMovement('Expense', category.name, '12.34', comment)
+    await expect(purchase).toBeVisible()
+    await expect(balance).toHaveText('$107.66')
+    await expect.poll(count).toBe(1)
+    // A profile probe checks reachability before replay so unsent changes stay editable.
+    const firstAttempts = probes
+    await page.reload()
+    await expect(balance).toHaveText('$107.66')
+    await expect.poll(() => probes).toBeGreaterThan(firstAttempts)
+    await addMovement('Income', income.name, '50.00', salary)
+    await expect(page.getByText(salary, { exact: true })).toBeVisible()
+    await expect(balance).toHaveText('$157.66')
+    await expect.poll(count).toBe(2)
+  } finally {
+    release()
+  }
+  const quiet = async () => {
+    await expect(page.locator('main .v-alert:visible, .v-snackbar:visible')).toHaveCount(0)
+  }
+  await quiet()
+  await openPanel()
+  await expect(panel).toContainText(comment)
+  await expect(panel).toContainText(salary)
+  await panel.getByRole('button', { name: 'Close dialog' }).click()
+  await page.locator('.balance-select').click()
+  await page.getByRole('option', { name: 'Cash', exact: true }).click()
+  await expect(balance).toHaveText('$20.00')
+  await expect(existing).toBeVisible()
+  await expect(purchase).toHaveCount(0)
+  await page.locator('.balance-select').click()
+  await page.getByRole('option', { name: 'Total', exact: true }).click()
+  await expect(balance).toHaveText('$157.66')
+  await page.goto('/transactions?period=month&type=Expense')
+  await expect(purchase).toBeVisible()
+  await expect(existing).toBeVisible()
+  await expect(page.getByText('Total: $22.34', { exact: true })).toBeVisible()
+  await page.getByLabel('Search transactions', { exact: true }).fill('groceries')
+  await expect(existing).toHaveCount(0)
+  await expect(purchase).toBeVisible()
+  await expect(page.getByText('Total: $12.34', { exact: true })).toBeVisible()
+  await quiet()
+  await page.goto('/accounts')
+  await expect(page.getByText('$137.66', { exact: true })).toBeVisible()
+  await quiet()
+  await page.goto('/categories')
+  await expect(
+    page.getByRole('button', { name: `Edit ${category.name}`, exact: true })
+  ).toBeVisible()
+  await quiet()
+  await page.goto('/goals')
+  await expect(page.getByText('No savings goals yet', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'New Goal', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'New goal', exact: true })
+  await dialog.getByLabel('Name', { exact: true }).click()
+  await dialog.getByLabel('Name', { exact: true }).fill(vacation)
+  await dialog.getByLabel('Target amount', { exact: true }).fill('800')
+  await expect(dialog.getByLabel('Name', { exact: true })).toHaveValue(vacation)
+  await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+  await expect(dialog).not.toBeVisible()
+  await expect(page.getByText(vacation, { exact: true })).toBeVisible()
+  await page.reload()
+  await expect(page.getByText(vacation, { exact: true })).toBeVisible()
+  await quiet()
+  await page.goto('/recurring')
+  await expect(page.getByText('No recurring rules yet', { exact: true })).toBeVisible()
+  await quiet()
+  await page.goto('/budgets')
+  await expect(page.getByText(/^No budgets for /)).toBeVisible()
+  await quiet()
+  await page.goto('/analytics?months=3&days=7')
+  await expect(page.getByRole('region', { name: 'Category Comparison' })).toContainText(
+    category.name
+  )
+  await expect(page.getByRole('img', { name: 'Balance trend for the last 7 days' })).toBeVisible()
+  await quiet()
+  await page.goto('/settings')
+  await expect(page.getByLabel('Display Name', { exact: true })).toHaveValue(user.name)
+  await quiet()
+  await page.goto('/')
+  await expect(balance).toHaveText('$157.66')
+  await expect(purchase).toBeVisible()
+  await expect(page.getByText(salary, { exact: true })).toBeVisible()
+  await expect.poll(count).toBe(3)
+  await quiet()
+  // APIRequestContext bypasses the browser's disconnected route.
+  expect(
+    (
+      await page.request.post('/api/transactions', {
+        headers,
+        data: {
+          clientId: randomUUID(),
+          accountId: cash,
+          amount: 5,
+          categoryId: category.id,
+          type: 'Expense',
+          comment: remote
+        }
+      })
+    ).status()
+  ).toBe(201)
+  await expect(page.getByText(remote, { exact: true })).toHaveCount(0)
+  await page.unroute('**/api/**')
+  await expect.poll(count, { timeout: 30_000 }).toBe(0)
+  const response = await page.request.get('/api/transactions?search=Local', { headers })
+  const data = await response.json()
+  expect(data.total).toBe(2)
+  expect(data.items).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ type: 'Expense', amount: 12.34 }),
+      expect.objectContaining({ type: 'Income', amount: 50 })
+    ])
+  )
+  expect(await (await page.request.get('/api/goals', { headers })).json()).toMatchObject([
+    { name: vacation, targetAmount: 800 }
+  ])
+  await expect(balance).toHaveText('$152.66')
+  await expect(purchase).toHaveCount(1)
+  await expect(page.getByText(salary, { exact: true })).toHaveCount(1)
+  await expect(page.getByText(remote, { exact: true })).toHaveCount(1)
+  await openPanel()
+  await expect(panel).toContainText('No pending changes.')
+  expect(errors).toEqual([])
+})
+
 test('account Total exclusion saves from its switch and persists after reload', async ({
   page
 }, info) => {
+  test.setTimeout(75_000)
   const registration = await page.request.post('/auth/register', {
     data: {
       name: 'Total owner',
@@ -33,6 +271,42 @@ test('account Total exclusion saves from its switch and persists after reload', 
       })
     ).status()
   ).toBe(201)
+  const categories = await (await page.request.get('/api/categories', { headers })).json()
+  const category = categories.find((item: { type: string }) => item.type === 'Expense')
+  for (const [accountId, amount, comment] of [
+    [`main-${user.id}`, 10, 'Main expense'],
+    [`cash-${user.id}`, 20, 'Cash expense']
+  ]) {
+    expect(
+      (
+        await page.request.post('/api/transactions', {
+          headers,
+          data: {
+            clientId: randomUUID(),
+            accountId,
+            categoryId: category.id,
+            type: 'Expense',
+            amount,
+            comment
+          }
+        })
+      ).status()
+    ).toBe(201)
+    expect(
+      (
+        await page.request.post('/api/budgets', {
+          headers,
+          data: {
+            clientId: randomUUID(),
+            accountId,
+            categoryId: category.id,
+            amount: 100,
+            period: 'MONTH'
+          }
+        })
+      ).status()
+    ).toBe(201)
+  }
   await page.addInitScript(
     ({ token, user }) => {
       localStorage.setItem('porkex_token', token)
@@ -41,7 +315,7 @@ test('account Total exclusion saves from its switch and persists after reload', 
     { token, user }
   )
   await page.goto('/')
-  await expect(page.locator('.dashboard-total')).toHaveText('$1,200.00')
+  await expect(page.locator('.dashboard-total')).toHaveText('$1,170.00')
   await page.goto('/accounts')
   await page.getByRole('button', { name: 'Edit Cash', exact: true }).click()
   let dialog = page.getByRole('dialog', { name: 'Edit account', exact: true })
@@ -49,9 +323,38 @@ test('account Total exclusion saves from its switch and persists after reload', 
   await dialog.getByRole('button', { name: 'Update', exact: true }).click()
   await expect(dialog).not.toBeVisible()
   await page.goto('/')
-  await expect(page.locator('.dashboard-total')).toHaveText('$1,000.00')
+  await expect(page.locator('.dashboard-total')).toHaveText('$990.00')
+  await page
+    .getByRole('group', { name: 'Dashboard period', exact: true })
+    .getByRole('button', { name: 'Month', exact: true })
+    .click()
+  await expect(page.getByText('Main expense', { exact: true })).toBeVisible()
+  await expect(page.getByText('Cash expense', { exact: true })).toHaveCount(0)
+  await expect(page.locator('.budget-summary-label')).toHaveText([/Main/])
+  const summaryResponse = await page.request.get('/api/dashboard/summary', { headers })
+  expect(summaryResponse.status()).toBe(200)
+  expect(await summaryResponse.json()).toMatchObject({
+    globalBalance: 990,
+    totalExpense: 10,
+    transactionCount: 1
+  })
   await page.reload()
-  await expect(page.locator('.dashboard-total')).toHaveText('$1,000.00')
+  await expect(page.locator('.dashboard-total')).toHaveText('$990.00')
+  await page
+    .getByRole('group', { name: 'Dashboard period', exact: true })
+    .getByRole('button', { name: 'Month', exact: true })
+    .click()
+  await page.locator('.balance-select').click()
+  await page.getByRole('option', { name: 'Cash', exact: true }).click()
+  await expect(page.locator('.dashboard-total')).toHaveText('$180.00')
+  await expect(page.getByText('Cash expense', { exact: true })).toBeVisible()
+  await expect(page.getByText('Main expense', { exact: true })).toHaveCount(0)
+  await expect(page.locator('.budget-summary-label')).toHaveText([/\$80\.00 left/])
+  await page.locator('.balance-select').click()
+  await page.getByRole('option', { name: 'Total', exact: true }).click()
+  await page.goto('/transactions?period=month&type=Expense')
+  await expect(page.getByText('Main expense', { exact: true }).first()).toBeVisible()
+  await expect(page.getByText('Cash expense', { exact: true }).first()).toBeVisible()
   await page.goto('/accounts')
   await page.getByRole('button', { name: 'Edit Cash', exact: true }).click()
   dialog = page.getByRole('dialog', { name: 'Edit account', exact: true })
@@ -60,7 +363,81 @@ test('account Total exclusion saves from its switch and persists after reload', 
   await dialog.getByRole('button', { name: 'Update', exact: true }).click()
   await expect(dialog).not.toBeVisible()
   await page.goto('/')
-  await expect(page.locator('.dashboard-total')).toHaveText('$1,200.00')
+  await expect(page.locator('.dashboard-total')).toHaveText('$1,170.00')
+})
+
+test('recurring rule edits reach the API online and after offline replay', async ({
+  page,
+  context
+}, info) => {
+  const registration = await page.request.post('/auth/register', {
+    data: {
+      name: 'Recurring edit owner',
+      email: `recurring-edit-${info.project.name}@example.test`,
+      password: 'secret123'
+    }
+  })
+  expect(registration.status()).toBe(201)
+  const { token, user } = await registration.json()
+  const headers = { Authorization: `Bearer ${token}` }
+  const categories = await (await page.request.get('/api/categories', { headers })).json()
+  const category = categories.find((item: { type: string }) => item.type === 'Expense')
+  const created = await page.request.post('/api/recurring', {
+    headers,
+    data: {
+      accountId: `main-${user.id}`,
+      clientId: randomUUID(),
+      categoryId: category.id,
+      type: 'Expense',
+      description: 'Original rent',
+      amount: 10,
+      frequency: 'MONTH',
+      interval: 1,
+      startDate: '2090-01-01'
+    }
+  })
+  expect(created.status()).toBe(201)
+  const rule = await created.json()
+  const readRule = async () => {
+    const response = await page.request.get('/api/recurring', { headers })
+    expect(response.status()).toBe(200)
+    return (await response.json()).find((item: { id: number }) => item.id === rule.id)
+  }
+  await page.addInitScript(
+    ({ token, user }) => {
+      localStorage.setItem('porkex_token', token)
+      localStorage.setItem('porkex_user', JSON.stringify(user))
+    },
+    { token, user }
+  )
+  await page.goto('/recurring')
+  const edit = async (before: string, after: string, amount: string) => {
+    await page.getByRole('button', { name: `Edit ${before}`, exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: 'Edit Recurring Rule', exact: true })
+    const comment = dialog.getByLabel('Comment', { exact: true })
+    await comment.fill(after)
+    await expect(comment).toHaveValue(after)
+    await dialog.getByLabel('Amount', { exact: true }).fill(amount)
+    await dialog.getByRole('button', { name: 'Update', exact: true }).click()
+    await expect(dialog).not.toBeVisible()
+  }
+  await edit('Original rent', 'Online rent', '25.50')
+  await expect.poll(readRule).toMatchObject({ description: 'Online rent', amount: 25.5 })
+  await context.setOffline(true)
+  await edit('Online rent', 'Offline rent', '31.75')
+  await expect(page.getByText('1 change waiting to sync.', { exact: false })).toHaveCount(0)
+  const pending = await page.evaluate((path: string) => {
+    const queue: { path: string; method: string; body: string }[] = JSON.parse(
+      localStorage.getItem('porkex_outbox') || '[]'
+    )
+    const entry = queue.find(item => item.path === path && item.method === 'PUT')
+    return entry ? JSON.parse(entry.body) : null
+  }, `/recurring/${rule.id}`)
+  expect(pending).toMatchObject({ description: 'Offline rent', amount: 31.75 })
+  expect(await readRule()).toMatchObject({ description: 'Online rent', amount: 25.5 })
+  await context.setOffline(false)
+  await expect.poll(readRule).toMatchObject({ description: 'Offline rent', amount: 31.75 })
+  await expect(page.getByRole('button', { name: 'Edit Offline rent', exact: true })).toBeVisible()
 })
 
 test('recurring account filters preserve history and rule cards show their account with balanced gaps', async ({
@@ -263,11 +640,10 @@ test('Retry confirms a queued account restoration before its blocked balance del
     { token, user, adjustment }
   )
   await page.goto('/accounts')
-  await expect(
-    page
-      .getByRole('alert')
-      .filter({ hasText: 'Restore the archived account before changing its balance.' })
-  ).toBeVisible()
+  const pending = page.getByRole('dialog', { name: 'Pending Changes' })
+  await expect(pending.getByRole('alert')).toContainText('Sync conflict')
+  await expect(pending).toContainText('Restore the archived account before changing its balance.')
+  await pending.getByRole('button', { name: 'Close dialog' }).click()
   await page.getByRole('button', { name: 'Restore Blocked Cash', exact: true }).click()
   await page
     .getByRole('dialog', { name: 'Restore account?', exact: true })
@@ -276,7 +652,8 @@ test('Retry confirms a queued account restoration before its blocked balance del
   await expect(page.getByText('Restoration pending', { exact: true })).toBeVisible()
   await page.reload()
   await expect(page.getByText('Restoration pending', { exact: true })).toBeVisible()
-  await page.getByRole('button', { name: 'Retry', exact: true }).click()
+  // The blocked deletion is first, followed by its queued restore prerequisite.
+  await pending.getByRole('button', { name: 'Retry', exact: true }).first().click()
   await expect
     .poll(() =>
       page.evaluate(() => JSON.parse(localStorage.getItem('porkex_outbox') || '[]').length)
@@ -799,11 +1176,14 @@ test('Danger Zone confirmation revokes the phone session and preserves its offli
     localStorage.setItem('porkex_user', JSON.stringify(user))
   }
   await page.addInitScript(init, { token, user })
-  const phone = await browser.newContext({ timezoneId: 'America/Lima' })
+  const phone = await browser.newContext({
+    timezoneId: 'America/Lima',
+    baseURL: info.project.use.baseURL
+  })
   try {
     await phone.addInitScript(init, { token, user })
     const mobile = await phone.newPage()
-    await mobile.goto('http://localhost:4178/transactions')
+    await mobile.goto('/transactions')
     await quickAction(mobile, 'Expense')
     const draft = mobile.getByRole('dialog')
     await draft.getByLabel('Amount', { exact: true }).fill('13')
@@ -872,7 +1252,7 @@ test('Danger Zone confirmation revokes the phone session and preserves its offli
       },
       { token: signedIn.token, user }
     )
-    await mobile.goto('http://localhost:4178/transactions')
+    await mobile.goto('/transactions')
     await mobile.evaluate(() => window.dispatchEvent(new Event('online')))
     await expect
       .poll(() =>
@@ -1055,7 +1435,7 @@ test('lost catalog responses replay through the real API without blocking the qu
   }
 })
 
-test('delayed phone edit keeps a newer server edit and drains the real queue', async ({
+test('delayed phone edit prompts before discarding it and keeps a newer server edit', async ({
   page,
   context
 }, info) => {
@@ -1108,6 +1488,13 @@ test('delayed phone edit keeps a newer server edit and drains the real queue', a
   expect(newer.status()).toBe(200)
   await context.setOffline(false)
   await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  const conflict = page.getByRole('dialog', { name: 'Pending Changes' })
+  await expect(conflict).toContainText('A newer edit exists on the server.')
+  await conflict.getByRole('button', { name: 'Discard', exact: true }).click()
+  await page
+    .getByRole('dialog', { name: 'Discard pending change?' })
+    .getByRole('button', { name: 'Discard', exact: true })
+    .click()
   await expect
     .poll(() =>
       page.evaluate(() => JSON.parse(localStorage.getItem('porkex_outbox') || '[]').length)
@@ -1115,9 +1502,6 @@ test('delayed phone edit keeps a newer server edit and drains the real queue', a
     .toBe(0)
   const rows = await (await page.request.get('/api/transactions', { headers })).json()
   expect(rows.items[0].amount).toBe(30)
-  await expect(
-    page.getByText('A newer edit was kept. The movement has been refreshed.', { exact: true })
-  ).toBeVisible()
 })
 
 test('real analytics totals, net results and averages reach the income and expense chart', async ({
@@ -1172,11 +1556,12 @@ test('real analytics totals, net results and averages reach the income and expen
     { token, user }
   )
 
-  const response = page.waitForResponse(
-    response => new URL(response.url()).pathname === '/api/analytics'
-  )
   await page.goto('/analytics?months=3&days=7')
-  const analyticsResponse = await response
+  // The PWA computes this chart locally. Compare it with the same API window.
+  const analyticsResponse = await page.request.get(
+    '/api/analytics?months=3&days=7&today=2024-03-06',
+    { headers }
+  )
   expect(analyticsResponse.status()).toBe(200)
   const data = await analyticsResponse.json()
   expect(data.range).toEqual({ months: 3, days: 7 })
@@ -1210,13 +1595,13 @@ test('real analytics totals, net results and averages reach the income and expen
   expect(data.insights.currentMonthExpense).toBe(0)
   await expectIncomeExpenseChart(page)
 
-  const nextResponse = page.waitForResponse(response => {
-    const url = new URL(response.url())
-    return url.pathname === '/api/analytics' && url.searchParams.get('months') === '6'
+  const nextResponse = await page.request.get('/api/analytics?months=6&days=7&today=2024-03-06', {
+    headers
   })
+  await page.context().setOffline(true)
   await page.getByLabel('Months', { exact: true }).fill('6')
   await page.getByLabel('Months', { exact: true }).press('Enter')
-  const expanded = await (await nextResponse).json()
+  const expanded = await nextResponse.json()
   expect(expanded.monthlyData).toHaveLength(6)
   expect(expanded.monthlyData.slice(0, 3)).toEqual([
     { month: 'Oct 23', monthStart: '2023-10-01', income: 0, expense: 0, net: 0, avgExpense: 0 },
@@ -1279,7 +1664,7 @@ test('real API and temporary SQLite confirm a replay exactly once', async ({
   await expect(dialog).not.toBeVisible()
   await expect(
     page.getByText('Change saved on this device; waiting to sync.', { exact: true })
-  ).toBeVisible()
+  ).toHaveCount(0)
   await context.setOffline(false)
   await page.evaluate(() => window.dispatchEvent(new Event('online')))
   await expect(page.getByText(description, { exact: true })).toBeVisible()
@@ -1512,6 +1897,7 @@ test('accounts, savings, favorites, tag filters and balance privacy work togethe
   await page.goto('/goals')
   await page.getByRole('button', { name: 'New Goal', exact: true }).click()
   dialog = page.getByRole('dialog', { name: 'New goal', exact: true })
+  await dialog.getByLabel('Name', { exact: true }).click()
   await dialog.getByLabel('Name', { exact: true }).fill('Vacation')
   await dialog.getByLabel('Target amount', { exact: true }).fill('800')
   await dialog.getByRole('button', { name: 'Create', exact: true }).click()
@@ -1531,7 +1917,7 @@ test('accounts, savings, favorites, tag filters and balance privacy work togethe
   await page.goto('/')
   await page.locator('.balance-select').click()
   await page.getByRole('option', { name: 'Cash', exact: true }).click()
-  await expect(page).toHaveURL('http://localhost:4178/')
+  await expect(page).toHaveURL('/')
   await expect
     .poll(() =>
       page.evaluate(id => localStorage.getItem(`porkex_dashboard_account_${id}`), user.id)
@@ -1616,7 +2002,7 @@ test('accounts, savings, favorites, tag filters and balance privacy work togethe
   await expect(dialog).not.toBeVisible()
   await page.getByRole('button', { name: 'Pending Changes', exact: true }).click()
   const center = page.getByRole('dialog', { name: 'Pending Changes', exact: true })
-  await expect(center.getByRole('button', { name: 'Retry and edit', exact: true })).toBeVisible()
+  await expect(center.getByRole('button', { name: 'Edit', exact: true })).toBeEnabled()
   await center.getByRole('button', { name: 'Discard', exact: true }).click()
   const confirmation = page.getByRole('dialog', { name: 'Discard pending change?', exact: true })
   await confirmation.getByRole('button', { name: 'Discard', exact: true }).click()
@@ -1874,6 +2260,7 @@ test('yearly budgets can be created and dashboard cycles follow Day Week Month Y
   const categories = await (await page.request.get('/api/categories', { headers })).json()
   const category = categories.find((item: { type: string }) => item.type === 'Expense')
   for (const [period, amount] of [
+    ['DAY', 25],
     ['WEEK', 100],
     ['MONTH', 200]
   ])
@@ -1900,7 +2287,12 @@ test('yearly budgets can be created and dashboard cycles follow Day Week Month Y
   )
   await page.goto('/budgets')
   const period = page.getByRole('group', { name: 'Budget period', exact: true })
-  await expect(period.getByRole('button')).toHaveText(['This week', 'This month', 'This year'])
+  await expect(period.getByRole('button')).toHaveText([
+    'Today',
+    'This week',
+    'This month',
+    'This year'
+  ])
   await expect(period.getByRole('button', { name: 'This week', exact: true })).toHaveAttribute(
     'aria-pressed',
     'true'
@@ -1922,7 +2314,7 @@ test('yearly budgets can be created and dashboard cycles follow Day Week Month Y
     .locator('.v-card')
     .filter({ has: page.getByText('Budget Summary', { exact: true }) })
   for (const [label, cycle, amount] of [
-    ['Day', 'Weekly', '$100.00'],
+    ['Day', 'Daily', '$25.00'],
     ['Week', 'Weekly', '$100.00'],
     ['Month', 'Monthly', '$200.00'],
     ['Year', 'Yearly', '$300.00']
@@ -1993,6 +2385,7 @@ test('goal create and removal errors stay inside their modal and clear between a
   await page.goto('/goals')
   await page.getByRole('button', { name: 'New Goal', exact: true }).click()
   let dialog = page.getByRole('dialog', { name: 'New goal', exact: true })
+  await dialog.getByLabel('Name', { exact: true }).click()
   await dialog.getByLabel('Name', { exact: true }).fill('Vacation')
   await dialog.getByLabel('Target amount', { exact: true }).fill('200')
   await dialog.getByRole('button', { name: 'Create', exact: true }).click()
@@ -2084,4 +2477,208 @@ test('readable account tag and category URLs resolve internal IDs and accept leg
   expect(query.has('accountId') || query.has('tagId')).toBe(false)
   await page.reload()
   await expect(page.getByText('Readable URL lunch', { exact: true })).toBeVisible()
+})
+test('closed PWA uploads queued work and downloads remote changes before reopening offline', async ({
+  page,
+  context,
+  request
+}, info) => {
+  test.setTimeout(100000)
+  const registration = await request.post('/auth/register', {
+    data: {
+      name: 'Background owner',
+      email: 'closed-' + info.project.name + randomUUID() + '@example.test',
+      password: 'secret123'
+    }
+  })
+  expect(registration.status()).toBe(201)
+  const { token, user } = await registration.json()
+  const headers = { Authorization: 'Bearer ' + token, 'X-Porkex-Time-Zone': 'America/Lima' }
+  const base = '/api/accounts/main-' + user.id
+  expect(
+    (
+      await request.put(base, {
+        headers,
+        data: { openingBalance: 100, mutationId: randomUUID(), editedAt: new Date().toISOString() }
+      })
+    ).ok()
+  ).toBe(true)
+  const categories = await (await request.get('/api/categories', { headers })).json()
+  const income = categories.find((row: { type: string }) => row.type === 'Income')
+  await page.addInitScript(
+    ({ user, token }) => {
+      localStorage.setItem('porkex_token', token)
+      localStorage.setItem('porkex_user', JSON.stringify(user))
+    },
+    { user, token }
+  )
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Pending Changes', exact: true }).click()
+  await expect(page.getByRole('dialog')).toContainText('Offline data ready')
+  await page.evaluate(() => navigator.serviceWorker.ready.then(() => true))
+  await page.route('**/api/**', route =>
+    route.fulfill({ status: 503, json: { error: 'Unavailable' } })
+  )
+  await page.goto('/categories')
+  await page.getByRole('button', { name: 'New Category', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Name', { exact: true }).fill('Local books')
+  await dialog.getByRole('button', { name: 'Create', exact: true }).click()
+  await expect(dialog).not.toBeVisible()
+  await page.goto('/transactions')
+  await quickAction(page, 'Expense')
+  await dialog.getByLabel('Amount', { exact: true }).fill('12.34')
+  await dialog.getByLabel('Comment (optional)').fill('Closed app purchase')
+  await dialog.locator('.v-select').filter({ hasText: 'Category' }).click()
+  await page.getByRole('option', { name: 'Local books', exact: true }).click()
+  await dialog.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(dialog).not.toBeVisible()
+  await expect(page.getByText('Closed app purchase', { exact: true })).toBeVisible()
+  expect(await page.evaluate(() => JSON.parse(localStorage.porkex_outbox).length)).toBe(2)
+  const rows = async () =>
+    (await (await request.get('/api/transactions/local', { headers })).json()).items
+  expect(await rows()).toHaveLength(0)
+  await page.close()
+  expect(context.pages()).toHaveLength(0)
+  expect(
+    (
+      await request.post('/api/transactions', {
+        headers,
+        data: {
+          clientId: randomUUID(),
+          type: 'Income',
+          categoryId: income.id,
+          amount: 25,
+          comment: 'Remote deposit'
+        }
+      })
+    ).status()
+  ).toBe(201)
+  await expect.poll(rows, { timeout: 40000 }).toHaveLength(2)
+  expect(await rows()).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        amount: 12.34,
+        comment: 'Closed app purchase',
+        category: expect.objectContaining({ name: 'Local books' })
+      })
+    ])
+  )
+  const worker = context.serviceWorkers()[0]!
+  await expect
+    .poll(
+      () =>
+        worker.evaluate(
+          () =>
+            new Promise<boolean>((resolve, reject) => {
+              const open = indexedDB.open('porkex-sync')
+              open.onerror = () => reject(open.error)
+              open.onsuccess = () => {
+                const db = open.result
+                const read = db.transaction('work').objectStore('work').get('active')
+                read.onsuccess = () => {
+                  resolve(!!read.result?.completed && !read.result.token)
+                  db.close()
+                }
+              }
+            })
+        ),
+      { timeout: 20000 }
+    )
+    .toBe(true)
+  await context.setOffline(true)
+  const reopened = await context.newPage()
+  await reopened.goto('/')
+  await expect(reopened.locator('.dashboard-total')).toHaveText('$112.66')
+  await expect(reopened.getByText('Closed app purchase', { exact: true })).toHaveCount(1)
+  await expect(reopened.getByText('Remote deposit', { exact: true })).toHaveCount(1)
+  expect(await reopened.evaluate(() => JSON.parse(localStorage.porkex_outbox).length)).toBe(0)
+})
+test('closed PWA preserves rejected expenses for correction and resumes the queue', async ({
+  page,
+  context,
+  request
+}, info) => {
+  test.setTimeout(90000)
+  const registration = await request.post('/auth/register', {
+    data: {
+      name: 'Conflict owner',
+      email: 'conflict-' + info.project.name + randomUUID() + '@example.test',
+      password: 'secret123'
+    }
+  })
+  expect(registration.status()).toBe(201)
+  const { token, user } = await registration.json()
+  const headers = { Authorization: 'Bearer ' + token, 'X-Porkex-Time-Zone': 'America/Lima' }
+  const funds = async (balance: number) =>
+    expect(
+      (
+        await request.put('/api/accounts/main-' + user.id, {
+          headers,
+          data: { balance, mutationId: randomUUID(), editedAt: new Date().toISOString() }
+        })
+      ).ok()
+    ).toBe(true)
+  await funds(100)
+  const categories = await (await request.get('/api/categories', { headers })).json()
+  const category = categories.find((row: { type: string }) => row.type === 'Expense')
+  await page.addInitScript(
+    ({ user, token }) => {
+      localStorage.setItem('porkex_token', token)
+      localStorage.setItem('porkex_user', JSON.stringify(user))
+    },
+    { user, token }
+  )
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Pending Changes', exact: true }).click()
+  await expect(page.getByRole('dialog')).toContainText('Offline data ready')
+  await page.evaluate(() => navigator.serviceWorker.ready.then(() => true))
+  await page.route('**/api/**', route =>
+    route.fulfill({ status: 503, json: { error: 'Unavailable' } })
+  )
+  await page.goto('/transactions')
+  await funds(10)
+  await quickAction(page, 'Expense')
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Amount', { exact: true }).fill('20')
+  await dialog.getByLabel('Comment (optional)').fill('Over budget')
+  await dialog.locator('.v-select').filter({ hasText: 'Category' }).click()
+  await page.getByRole('option', { name: category.name, exact: true }).click()
+  await dialog.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(dialog).not.toBeVisible()
+  await expect(page.getByText('Over budget', { exact: true })).toBeVisible()
+  expect(await page.evaluate(() => JSON.parse(localStorage.porkex_outbox).length)).toBe(1)
+  await page.close()
+  await expect
+    .poll(
+      () =>
+        context.serviceWorkers()[0]!.evaluate(
+          () =>
+            new Promise<string>((resolve, reject) => {
+              const open = indexedDB.open('porkex-sync')
+              open.onerror = () => reject(open.error)
+              open.onsuccess = () => {
+                const db = open.result
+                const read = db.transaction('work').objectStore('work').get('active')
+                read.onsuccess = () => {
+                  resolve(read.result?.completed ? read.result.queue[0]?.status : 'waiting')
+                  db.close()
+                }
+              }
+            })
+        ),
+      { timeout: 25000 }
+    )
+    .toBe('blocked')
+  const reopened = await context.newPage()
+  await reopened.goto('/')
+  const center = reopened.getByRole('dialog', { name: 'Pending Changes', exact: true })
+  await expect(center).toContainText('Sync conflict.')
+  await center.getByRole('button', { name: 'Edit', exact: true }).click()
+  const edit = reopened.getByRole('dialog', { name: 'Edit Transaction', exact: true })
+  await edit.getByLabel('Amount', { exact: true }).fill('5')
+  await edit.getByRole('button', { name: 'Update', exact: true }).click()
+  await expect(center).toContainText('No pending changes.', { timeout: 20000 })
+  const rows = await (await request.get('/api/transactions/local', { headers })).json()
+  expect(rows.items).toMatchObject([{ amount: 5, comment: 'Over budget' }])
 })

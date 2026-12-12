@@ -45,6 +45,7 @@ beforeEach(() => {
 afterEach(() => {
   notice?.unmount()
   notice = undefined
+  vi.useRealTimers()
   forms.splice(0).forEach(wrapper => wrapper.unmount())
   activeWrites.value = 0
   vi.restoreAllMocks()
@@ -76,7 +77,6 @@ function dirtyForm() {
   return { dirty, busy }
 }
 const updateButton = () => notice!.findAll('button').find(button => button.text() === 'Update')!
-const laterButton = () => notice!.findAll('button').find(button => button.text() === 'Later')!
 
 function waitingRegistration() {
   let state: ServiceWorkerState = 'installed'
@@ -113,9 +113,7 @@ describe('safe update prompts', () => {
     await renderAvailable()
     expect(notice!.text()).toContain('A new version')
     expect(sw.update).not.toHaveBeenCalled()
-    await laterButton().trigger('click')
-    expect(notice!.text()).not.toContain('A new version')
-    expect(sw.update).not.toHaveBeenCalled()
+    expect(notice!.findAll('button').map(button => button.text())).toEqual(['Update'])
   })
 
   it('blocks updates for dirty forms, busy forms and in-flight API writes', async () => {
@@ -228,6 +226,29 @@ describe('safe update prompts', () => {
     notice!.unmount()
     notice = undefined
     expect(remove).toHaveBeenCalledOnce()
+  })
+
+  it('retries a lost activation message once and restores the button if the worker stalls', async () => {
+    await renderAvailable()
+    vi.useFakeTimers()
+    await updateButton().trigger('click')
+    expect(sw.update).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(sw.update).toHaveBeenCalledTimes(2)
+    expect(sw.update).toHaveBeenLastCalledWith({ type: 'SKIP_WAITING' })
+    await vi.advanceTimersByTimeAsync(13_000)
+    expect(sw.update).toHaveBeenCalledTimes(2)
+    expect(updateButton().attributes('disabled')).toBeUndefined()
+    expect(notice!.text()).toContain('Please retry')
+  })
+
+  it('does not start a competing update check while a worker is waiting', async () => {
+    notice = mount(UpdateNotice, { global: { stubs } })
+    const update = vi.fn(async () => undefined)
+    const registration = { waiting: {}, update } as unknown as ServiceWorkerRegistration
+    sw.options!.onRegisteredSW('/sw.js', registration)
+    window.dispatchEvent(new Event('focus'))
+    expect(update).not.toHaveBeenCalled()
   })
 
   it('handles missing chunks with a prompt while retaining unfinished drafts', async () => {

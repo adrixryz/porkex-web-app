@@ -1,7 +1,7 @@
 <template>
   <AppPage>
     <!-- LOADING SKELETON -->
-    <AppPageSkeleton v-if="loading && !hasLoaded" page="dashboard" />
+    <AppPageSkeleton v-if="loading && !hasLoaded && !pendingActivity.length" page="dashboard" />
 
     <!-- ACTUAL CONTENT -->
     <template v-else>
@@ -27,19 +27,14 @@
           </div>
           <h1
             class="dashboard-total text-h3 font-weight-bold"
+            :style="{ '--balance-length': balanceText.length }"
             :class="
-              !hideBalances && !totalScopeUncertain && summary.globalBalance < 0
+              !hideBalances && dashboardAvailable && displayedBalance < 0
                 ? 'text-error'
                 : 'text-on-surface'
             "
           >
-            {{
-              hideBalances
-                ? '****'
-                : totalScopeUncertain
-                  ? '—'
-                  : cs + formatMoney(summary.globalBalance)
-            }}
+            {{ balanceText }}
           </h1>
         </template>
         <template #period>
@@ -74,7 +69,7 @@
               :value="
                 hideBalances
                   ? '****'
-                  : totalScopeUncertain
+                  : !dashboardAvailable
                     ? '—'
                     : `+${cs}${formatMoney(summary.totalIncome)}`
               "
@@ -92,7 +87,7 @@
               :value="
                 hideBalances
                   ? '****'
-                  : totalScopeUncertain
+                  : !dashboardAvailable
                     ? '—'
                     : `-${cs}${formatMoney(summary.totalExpense)}`
               "
@@ -107,7 +102,7 @@
               :value-sizing-length="kpiValueLength"
               responsive
               compact
-              :value="hideBalances ? '****' : totalScopeUncertain ? '—' : summary.transactionCount"
+              :value="hideBalances ? '****' : !dashboardAvailable ? '—' : summary.transactionCount"
               :icon="mdiReceiptTextOutline"
               color="primary"
               value-class="text-on-surface"
@@ -115,19 +110,12 @@
           </v-col>
         </template>
       </DashboardOverview>
-      <v-alert v-if="dbError || budgetsError" type="warning" class="mb-4">
+      <v-alert v-if="(dbError || budgetsError) && !projectedDashboard" type="warning" class="mb-4">
         {{ translate(dbError || budgetsError) }}
-      </v-alert>
-      <v-alert v-if="totalScopeUncertain" type="info" class="mb-4">
-        {{
-          translate(
-            'Dashboard totals and lists are unavailable until the account inclusion change is resolved and data refreshes.'
-          )
-        }}
       </v-alert>
 
       <!-- MAIN TWO COLUMNS -->
-      <v-row v-if="!totalScopeUncertain">
+      <v-row v-if="dashboardAvailable || pendingActivity.length" class="dashboard-details">
         <v-col cols="12" md="8" order="2" order-md="1">
           <AppCard
             :title="translate('Recent Transactions')"
@@ -152,10 +140,10 @@
                 {{ translate('View All') }}
               </AppButton>
             </template>
-            <AppCardBody padding="pa-0">
+            <AppCardBody v-if="dashboardAvailable || visibleRecent.length" padding="pa-0">
               <v-list lines="two" bg-color="transparent" class="py-0">
                 <AppEmptyState
-                  v-if="db.recentTransactions.length === 0"
+                  v-if="visibleRecent.length === 0"
                   :icon="mdiReceiptTextClockOutline"
                   :title="translate('No transactions yet')"
                   :description="
@@ -164,15 +152,27 @@
                   padding="10"
                 />
                 <template v-for="(tx, i) in visibleRecent" :key="tx.id">
-                  <v-list-item class="px-6 py-3 hover-item recent-transaction-item">
+                  <v-list-item
+                    class="px-6 py-3 hover-item recent-transaction-item"
+                    tabindex="0"
+                    @dblclick="onRecentDoubleClick($event, tx)"
+                    @pointerup="onRecentTouch($event, tx)"
+                    @pointercancel="lastTouch = null"
+                    @keydown.enter.self.prevent="editRecent(tx)"
+                  >
                     <TransactionSummary
                       :transaction="tx"
                       compact-spacing
+                      align-comments
                       :hide-amounts="hideBalances"
-                    />
+                    >
+                      <template v-if="tx.id < 0 && !tx.recurringId" #status>
+                        <PendingTransactionButton />
+                      </template>
+                    </TransactionSummary>
                   </v-list-item>
                   <v-divider
-                    v-if="i < db.recentTransactions.length - 1"
+                    v-if="i < visibleRecent.length - 1"
                     class="border-outline-variant"
                   ></v-divider>
                 </template>
@@ -182,7 +182,7 @@
         </v-col>
 
         <!-- PIE CHART -->
-        <v-col cols="12" md="4" order="1" order-md="2">
+        <v-col v-if="dashboardAvailable" cols="12" md="4" order="1" order-md="2">
           <AppCard
             :title="translate('Transactions Breakdown')"
             title-class="font-weight-bold"
@@ -226,12 +226,7 @@
                   }}
                 </p>
               </div>
-              <div
-                v-else
-                style="width: 100%; max-width: 220px; position: relative"
-                role="img"
-                :aria-label="pieAriaLabel"
-              >
+              <div v-else class="dashboard-breakdown-chart" role="img" :aria-label="pieAriaLabel">
                 <Pie :data="chartData" :options="chartOptions" />
               </div>
               <div v-if="chartData.labels.length > 0" class="mt-3 w-100">
@@ -257,7 +252,7 @@
         </v-col>
       </v-row>
       <!-- BUDGETS AT A GLANCE -->
-      <v-row>
+      <v-row v-if="budgetsLoaded || budgetsStale || projectedDashboard">
         <v-col cols="12">
           <AppCard
             :title="translate('Budget Summary')"
@@ -352,6 +347,12 @@
       </v-row>
     </template>
 
+    <TransactionDialog
+      v-model="recentEditorOpen"
+      :transaction="editingRecent"
+      :type="editingRecent?.type"
+      @saved="onRecentSaved"
+    />
     <QuickActions
       :default-account-id="selectedAccountId === 'global' ? undefined : selectedAccountId"
     />
@@ -359,11 +360,20 @@
 </template>
 
 <script setup lang="ts">
+import { useProjectedBudgets } from '@/composables/useProjectedBudgets'
 import { t as translate } from '@/i18n'
 import { catalogSlug } from '@/utils/catalogSlugs'
 import { dashboardBudgetPeriod, budgetPeriodName } from '@/utils/budgetPeriods'
 import { useCategorySortedRecords } from '@/composables/useCategoryOrder'
 import AppPageSkeleton from '@/components/AppPageSkeleton.vue'
+import { sortTransactions } from '@/utils/transactionQueries'
+import PendingTransactionButton from '@/components/PendingTransactionButton.vue'
+import {
+  localMovementChanges,
+  pendingTransactions,
+  projectedCreates
+} from '@/composables/pendingTransactions'
+import { pendingActivity } from '@/composables/usePendingActivity'
 import { useRoute, useRouter } from 'vue-router'
 import QuickActions from '@/components/QuickActions.vue'
 import { watch } from 'vue'
@@ -374,8 +384,10 @@ import AppIconButton from '@/components/ui/AppIconButton.vue'
 
 import { ref, onMounted, computed } from 'vue'
 import { hiddenTransactionIds } from '@/utils/undoDelete'
+import TransactionDialog from '@/components/TransactionDialog.vue'
+import { pendingAction } from '@/composables/useSyncCenter'
+import { notifyMutation } from '@/utils/mutationFeedback'
 import TransactionSummary from '@/components/TransactionSummary.vue'
-import { useSnackbar } from '@/composables/useSnackbar'
 import AppButton from '@/components/ui/AppButton.vue'
 import AppCard from '@/components/ui/AppCard.vue'
 import AppCardBody from '@/components/ui/AppCardBody.vue'
@@ -388,12 +400,15 @@ import AppSegmentedControl from '@/components/ui/AppSegmentedControl.vue'
 import { Chart as ChartJS, ArcElement, Tooltip } from 'chart.js'
 import type { TooltipItem } from 'chart.js'
 import { Pie } from 'vue-chartjs'
-import { fetchJson, getUser } from '@/utils/api'
-import { warmDefaultAnalyticsCache } from '@/utils/offlineWarmup'
-import { outboxRevision, ownedPending } from '@/utils/outbox'
-import { pendingAccountWrites } from '@/utils/pendingAccountWrites'
+import { currentTransactionSnapshot } from '@/utils/localTransactions'
+import { fetchJson } from '@/utils/api'
+import {
+  buildLocalDashboard,
+  readLocalDashboard,
+  readLocalDashboardBudgets
+} from '@/utils/localDashboard'
 import { useAsyncData } from '@/composables/useAsyncData'
-import type { BudgetsResponse, DashboardResponse } from '@/types'
+import type { BudgetsResponse, DashboardResponse, Transaction } from '@/types'
 import { formatMoney, useCurrencySymbol } from '@/utils/currency'
 import { todayInput, parseDateOnly, toDateOnly, startOfWeek, formatPeriodLabel } from '@/utils/date'
 import { getDefaultPeriod, getFirstDayOfWeek } from '@/utils/preferences'
@@ -417,7 +432,6 @@ const colors = computed(() =>
   themeColors((name: string) => theme.themes.value.dark?.colors?.[name])
 )
 const cs = useCurrencySymbol()
-const { showSnack } = useSnackbar()
 
 const EMPTY_DASHBOARD: DashboardResponse = {
   globalBalance: 0,
@@ -434,47 +448,31 @@ const route = useRoute(),
 const {
   accounts,
   data: confirmedAccounts,
-  activeAccounts,
+  activeAccounts: activeCatalog,
   hasLoaded: accountsLoaded,
   loading: accountsLoading,
   error: accountsError,
   run: fetchAccounts
-} = useAccounts()
+} = useAccounts({ includeGoals: true })
+// Goals contribute to Total (including both sides of a pending transfer),
+// but cannot be selected for a standalone transaction dashboard.
+const activeAccounts = computed(() => activeCatalog.value.filter(row => !row.isGoal))
 const balanceOptions = computed(() => [{ id: 'global', name: 'Total' }, ...activeAccounts.value])
 const selectedAccountId = useDashboardAccount()
 const pendingScopeChange = computed(() => {
-  void outboxRevision.value
-  const userId = getUser()?.id
-  if (!userId) return false
-  let operations
-  try {
-    operations = [...ownedPending(userId), ...pendingAccountWrites.values()]
-  } catch {
-    return true
-  }
-  return operations.some(operation => {
-    if (operation.userId !== userId) return false
-    if (operation.method !== 'PUT' || !/^\/accounts\/[^/]+$/.test(operation.path)) return false
-    try {
-      const body = JSON.parse(operation.body || '{}') as Record<string, unknown>
-      if (typeof body.excludeFromTotalBalance !== 'boolean') return false
-      const id = decodeURIComponent(operation.path.split('/')[2]!)
-      const confirmed = confirmedAccounts.value.find(account => account.id === id)
-      return (
-        ('outcome' in operation && operation.outcome === 'unknown') ||
-        !confirmed ||
-        body.excludeFromTotalBalance !== (confirmed.excludeFromTotalBalance ?? false)
-      )
-    } catch {
-      return true
-    }
-  })
+  const selected = selectedAccountId.value
+  const confirmed = new Map(confirmedAccounts.value.map(row => [row.id, row]))
+  if (selected !== 'global')
+    return !confirmed.has(selected) && accounts.value.some(row => row.id === selected)
+  return (
+    accounts.value.length !== confirmed.size ||
+    accounts.value.some(
+      row =>
+        !confirmed.has(row.id) ||
+        !!row.excludeFromTotalBalance !== !!confirmed.get(row.id)?.excludeFromTotalBalance
+    )
+  )
 })
-const awaitingScopeRefresh = ref(false)
-const totalScopeUncertain = computed(
-  () =>
-    selectedAccountId.value === 'global' && (pendingScopeChange.value || awaitingScopeRefresh.value)
-)
 watch(
   () => route.query.account ?? route.query.accountId,
   value => {
@@ -546,20 +544,23 @@ const {
   data: db,
   loading,
   hasLoaded,
+  savedAt: dashboardSavedAt,
   isStale: dashboardStale,
   error: dbError,
   run: fetchDashboard
 } = useAsyncData<DashboardResponse>(
-  signal => fetchJson<DashboardResponse>(dashboardUrl(), { signal }),
+  (signal, key) => fetchJson<DashboardResponse>(key ?? dashboardUrl(), { signal }),
   EMPTY_DASHBOARD,
-  { cacheKey: dashboardUrl }
+  { cacheKey: dashboardUrl, localData: readLocalDashboard }
+)
+const dashboardAvailable = computed(
+  () => hasLoaded.value || dashboardStale.value || !!projectedDashboard.value
 )
 const canGoBack = computed(
   () =>
-    !totalScopeUncertain.value &&
     !loading.value &&
-    !!db.value.earliestDate &&
-    periodRange.value.from > db.value.earliestDate
+    !!summary.value.earliestDate &&
+    periodRange.value.from > summary.value.earliestDate
 )
 
 let hidden = false
@@ -577,7 +578,95 @@ function toggleBalances() {
     /* Retain the in-memory preference. */
   }
 }
-const summary = computed(() => db.value)
+const scopedPending = computed(() =>
+  pendingTransactions({
+    accounts: accounts.value,
+    includedOnly: selectedAccountId.value === 'global',
+    query: accountQuery(),
+    confirmed: db.value.recentTransactions
+  })
+)
+const pendingRecent = computed(() =>
+  scopedPending.value.filter(({ transaction }) => {
+    const day = transaction.date.slice(0, 10)
+    return day >= periodRange.value.from && day <= periodRange.value.to
+  })
+)
+const pendingBalanceDelta = computed(() => {
+  if (!dashboardAvailable.value) return 0
+  const baseline = db.value.balanceSavedAt ?? dashboardSavedAt.value
+  return projectedCreates(scopedPending.value, baseline).reduce(
+    (sum, row) => sum + Math.round(row.amount * 100) * (row.type === 'Income' ? 1 : -1),
+    0
+  )
+})
+const projectedDashboard = computed(() => {
+  const movements =
+    localMovementChanges.value?.items ??
+    (pendingScopeChange.value ? currentTransactionSnapshot()?.data.items : null)
+  if (!movements) return null
+  return buildLocalDashboard(
+    movements,
+    accounts.value,
+    selectedAccountId.value === 'global' ? null : selectedAccountId.value,
+    periodRange.value.from,
+    periodRange.value.to
+  )
+})
+const summary = computed(() => {
+  if (projectedDashboard.value) return projectedDashboard.value
+  const base = db.value
+  const additions = projectedCreates(pendingRecent.value, dashboardSavedAt.value)
+  if (!additions.length) return base
+  const pieChartData = base.pieChartData.map(item => ({ ...item }))
+  const incomePieChartData = (base.incomePieChartData ?? []).map(item => ({ ...item }))
+  let income = Math.round(base.totalIncome * 100)
+  let expense = Math.round(base.totalExpense * 100)
+  for (const row of additions) {
+    const cents = Math.round(row.amount * 100)
+    if (row.type === 'Income') income += cents
+    else expense += cents
+    if (!row.category) continue
+    const chart = row.type === 'Income' ? incomePieChartData : pieChartData
+    const slice = chart.find(item => item.label === row.category?.name)
+    if (slice) slice.value = (Math.round(slice.value * 100) + cents) / 100
+    else
+      chart.push({
+        label: row.category.name,
+        color: row.category.color || '#ccc',
+        value: row.amount
+      })
+  }
+  return {
+    ...base,
+    totalIncome: income / 100,
+    totalExpense: expense / 100,
+    transactionCount: base.transactionCount + additions.length,
+    pieChartData,
+    incomePieChartData
+  }
+})
+const displayedBalance = computed(() => {
+  // The same per-account calculation covers transfers, edits and new accounts.
+  if (accounts.value.some(row => row.pendingBalanceDelta) || pendingScopeChange.value) {
+    const scope = accounts.value.filter(row =>
+      selectedAccountId.value === 'global'
+        ? !row.excludeFromTotalBalance
+        : row.id === selectedAccountId.value
+    )
+    if (selectedAccountId.value === 'global' && accounts.value.length && !scope.length) return 0
+    if (scope.length && scope.every(row => row.projectedBalance !== undefined))
+      return scope.reduce((sum, row) => sum + Math.round(row.projectedBalance! * 100), 0) / 100
+  }
+  return (Math.round(db.value.globalBalance * 100) + pendingBalanceDelta.value) / 100
+})
+const balanceText = computed(() =>
+  hideBalances.value
+    ? '****'
+    : !dashboardAvailable.value
+      ? '—'
+      : cs.value + formatMoney(displayedBalance.value)
+)
 const kpiValueLength = computed(() =>
   hideBalances.value
     ? 4
@@ -589,7 +678,7 @@ const kpiValueLength = computed(() =>
 )
 onMounted(() => void fetchAccounts())
 
-// Budgets retain their own weekly/monthly cycle; Default Period chooses which
+// Budgets retain their own cycle; Default Period chooses which
 // cycle appears here; the selected period can override it for this visit.
 // The client's calendar day and preferred week start anchor it.
 const budgetPeriod = computed(() => dashboardBudgetPeriod(dashboardPeriod.value))
@@ -597,44 +686,112 @@ const budgetsCacheKey = () =>
   `/budgets?period=${budgetPeriod.value}&weekStart=${getFirstDayOfWeek()}&today=${toDateOnly(periodAnchor.value)}${selectedAccountId.value === 'global' ? '&scope=dashboard' : accountQuery()}`
 const {
   data: budgets,
+  savedAt: budgetsSavedAt,
   hasLoaded: budgetsLoaded,
   isStale: budgetsStale,
   run: fetchBudgets,
   error: budgetsError
 } = useAsyncData<BudgetsResponse>(
-  signal =>
-    fetchJson<BudgetsResponse>(budgetsCacheKey(), {
+  (signal, key) =>
+    fetchJson<BudgetsResponse>(key ?? budgetsCacheKey(), {
       signal
     }),
   { budgets: [], totals: [] },
-  { cacheKey: budgetsCacheKey }
+  { cacheKey: budgetsCacheKey, localData: readLocalDashboardBudgets }
 )
 
-// Dashboard is the first screen most sessions open. Warm Analytics' default
-// charts in the background so that screen can still render offline even if the
-// user has not navigated to Analytics yet in this browser session.
-let analyticsCacheWarmed = false
-watch([hasLoaded, dashboardStale], ([loaded, stale]) => {
-  if (loaded && !stale && !analyticsCacheWarmed) {
-    analyticsCacheWarmed = true
-    void warmDefaultAnalyticsCache()
-  }
+const visibleRecent = computed(() => {
+  const pending = pendingRecent.value
+  const editedIds = new Set(
+    pending
+      .filter(row => row.operation.method === 'PUT')
+      .map(row => Number(row.operation.path.split('/')[2]))
+  )
+  const pendingClientIds = new Set(pending.map(row => row.transaction.clientId).filter(Boolean))
+  const confirmed = summary.value.recentTransactions.filter(
+    tx =>
+      (tx.id > 0 || !!tx.recurringId) &&
+      !hiddenTransactionIds.value.has(tx.id) &&
+      !editedIds.has(tx.id) &&
+      !pendingClientIds.has(tx.clientId)
+  )
+  // Older transaction dates should not hide unsynchronized movements that
+  // still match the Dashboard's account and period.
+  return sortTransactions(
+    [
+      ...confirmed.slice(0, Math.max(0, 8 - pending.length)),
+      ...pending.map(row => row.transaction)
+    ],
+    'date',
+    'desc'
+  )
 })
 
-const visibleRecent = computed(() =>
-  db.value.recentTransactions.filter(tx => !hiddenTransactionIds.value.has(tx.id)).slice(0, 8)
-)
+const recentEditorOpen = ref(false)
+const editingRecent = ref<Transaction | null>(null)
+let lastTouch: { id: number; time: number; x: number; y: number } | null = null
+let lastTouchEdit = -Infinity
 
+function editRecent(tx: Transaction) {
+  if (tx.id < 0) {
+    const pending = pendingRecent.value.find(row => row.transaction.id === tx.id)
+    if (pending) pendingAction.value = { id: pending.operation.id, action: 'edit' }
+    return
+  }
+  editingRecent.value = tx
+  recentEditorOpen.value = true
+}
+
+function isRecentControl(event: Event) {
+  return (
+    event.target instanceof Element && !!event.target.closest('button, a, input, [role="button"]')
+  )
+}
+
+function onRecentDoubleClick(event: MouseEvent, tx: Transaction) {
+  if (!isRecentControl(event) && event.timeStamp - lastTouchEdit > 400) editRecent(tx)
+}
+
+function onRecentTouch(event: PointerEvent, tx: Transaction) {
+  if (event.pointerType !== 'touch' || !event.isPrimary) return
+  if (isRecentControl(event)) {
+    lastTouch = null
+    return
+  }
+  const tap = { id: tx.id, time: event.timeStamp, x: event.clientX, y: event.clientY }
+  if (
+    lastTouch?.id === tap.id &&
+    tap.time - lastTouch.time <= 350 &&
+    Math.hypot(tap.x - lastTouch.x, tap.y - lastTouch.y) <= 24
+  ) {
+    lastTouchEdit = tap.time
+    lastTouch = null
+    editRecent(tx)
+  } else lastTouch = tap
+}
+
+function onRecentSaved(result: { queued: boolean; superseded?: boolean }) {
+  notifyMutation(result.queued, 'Transaction updated!', result.superseded)
+}
+
+const projectedBudgets = useProjectedBudgets({
+  data: budgets,
+  savedAt: budgetsSavedAt,
+  accounts,
+  period: budgetPeriod,
+  anchor: () => periodAnchor.value,
+  dashboardAccount: () => selectedAccountId.value
+})
 const summaryBudgets = useCategorySortedRecords(
-  () => budgets.value.budgets,
+  () => projectedBudgets.value,
   () => accounts.value
 )
 const breakdownType = ref('Expense')
 const breakdownItems = computed(() =>
   [
     ...(breakdownType.value === 'Income'
-      ? (db.value.incomePieChartData ?? [])
-      : db.value.pieChartData)
+      ? (summary.value.incomePieChartData ?? [])
+      : summary.value.pieChartData)
   ].sort((a, b) => b.value - a.value || a.label.localeCompare(b.label))
 )
 const breakdownTotal = computed(
@@ -686,45 +843,7 @@ const pieAriaLabel = computed(() => {
 
 const loadDashboard = async () => {
   await Promise.all([fetchDashboard(), fetchBudgets()])
-  if (dbError.value) showSnack(dbError.value, 'error')
 }
-
-let dashboardBeforeScopeRefresh: DashboardResponse | null = null
-let budgetsBeforeScopeRefresh: BudgetsResponse | null = null
-watch(
-  pendingScopeChange,
-  (pending, previouslyPending) => {
-    if (pending) {
-      awaitingScopeRefresh.value = true
-      dashboardBeforeScopeRefresh = null
-      budgetsBeforeScopeRefresh = null
-    } else if (previouslyPending) {
-      dashboardBeforeScopeRefresh = db.value
-      budgetsBeforeScopeRefresh = budgets.value
-      if (selectedAccountId.value === 'global') void loadDashboard()
-    }
-  },
-  { immediate: true }
-)
-watch([db, budgets, hasLoaded, budgetsLoaded, dashboardStale, budgetsStale], () => {
-  if (
-    awaitingScopeRefresh.value &&
-    !pendingScopeChange.value &&
-    selectedAccountId.value === 'global' &&
-    dashboardBeforeScopeRefresh &&
-    budgetsBeforeScopeRefresh &&
-    db.value !== dashboardBeforeScopeRefresh &&
-    budgets.value !== budgetsBeforeScopeRefresh &&
-    hasLoaded.value &&
-    budgetsLoaded.value &&
-    !dashboardStale.value &&
-    !budgetsStale.value
-  ) {
-    awaitingScopeRefresh.value = false
-    dashboardBeforeScopeRefresh = null
-    budgetsBeforeScopeRefresh = null
-  }
-})
 
 watch([dashboardUrl, budgetsCacheKey, todayInput], () => {
   db.value = { ...EMPTY_DASHBOARD }
@@ -735,6 +854,18 @@ onMounted(loadDashboard)
 </script>
 
 <style scoped>
+.dashboard-breakdown-chart {
+  position: relative;
+  width: 100%;
+  max-width: 220px;
+  aspect-ratio: 1;
+}
+@media (600px <= width < 960px) {
+  .dashboard-details > .v-col {
+    flex-basis: 100%;
+    order: 0 !important;
+  }
+}
 .budget-summary-row {
   display: flex;
   align-items: flex-end;
@@ -771,14 +902,26 @@ onMounted(loadDashboard)
 }
 @media (max-width: 599px) {
   .balance-controls {
-    flex: 1 1 132px;
+    min-width: 0;
+  }
+  .balance-select :deep(.v-field) {
+    --v-field-padding-start: 10px;
+    --v-field-padding-end: 8px;
+  }
+  .balance-select :deep(.v-select__selection-text) {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .dashboard-total {
     flex: 0 0 auto;
     margin-left: auto;
     text-align: right;
-    font-size: 24px;
+    font-size: min(24px, calc((100cqi - 140px) / var(--balance-length) / 0.6));
   }
+}
+.recent-transaction-item {
+  touch-action: manipulation;
 }
 .hover-item {
   transition: background-color 0.2s;

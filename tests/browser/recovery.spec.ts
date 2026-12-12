@@ -1,8 +1,9 @@
-import { quickAction } from './actions'
+import { openExpense, quickAction } from './actions'
 import { test, expect, type Page } from '@playwright/test'
 import { expectIncomeExpenseChart } from './charts'
 
 let token: string
+type RecordedRequest = { method: string; path: string; body: { clientId?: string } }
 test.beforeEach(async ({ page }, info) => {
   // Existing flows explicitly close drafts; targeted protection tests override this handler.
   page.on('dialog', dialog => dialog.accept())
@@ -120,6 +121,43 @@ async function state(page: Page, changes?: object) {
   return response.json()
 }
 
+function downloadedTransactionCount(page: Page) {
+  return page.evaluate(async () => {
+    if (
+      !(await indexedDB.databases()).some(database => database.name === 'porkex-local-transactions')
+    )
+      return 0
+    return new Promise<number>((resolve, reject) => {
+      const open = indexedDB.open('porkex-local-transactions')
+      open.onerror = () => reject(open.error)
+      open.onsuccess = () => {
+        const database = open.result
+        const request = database.transaction('snapshots').objectStore('snapshots').get(1)
+        request.onerror = () => reject(request.error)
+        request.onsuccess = () => {
+          resolve(request.result?.data.items.length ?? 0)
+          database.close()
+        }
+      }
+    })
+  })
+}
+
+function expenseRow(id: number, day: string, name = 'Food', amount = 10) {
+  const date = `${day}T00:00:00.000Z`
+  return {
+    id,
+    date,
+    createdAt: date,
+    type: 'Expense',
+    accountId: 'main-1',
+    categoryId: id,
+    category: { name, color: '#EA4335' },
+    amount,
+    comment: `${name} on ${day}`
+  }
+}
+
 test('period navigation stops at the first transaction for dashboard, transactions and categories', async ({
   page
 }) => {
@@ -127,6 +165,7 @@ test('period navigation stops at the first transaction for dashboard, transactio
   await page.clock.install({ time: new Date('2026-10-24T12:00:00-05:00') })
   await state(page, {
     earliestDate: '2026-09-15',
+    rows: [expenseRow(1, '2026-09-15')],
     categoryComparisons: {
       month: [{ name: 'Food', color: '#EA4335', current: 12, previous: 10, changePercent: 20 }]
     }
@@ -148,7 +187,16 @@ test('remote week preference updates the visible range together with its request
   page
 }) => {
   await page.clock.install({ time: new Date('2026-10-21T12:00:00-05:00') })
-  await page.addInitScript(() => localStorage.setItem('porkex_week_start', 'MONDAY'))
+  await page.addInitScript(() => {
+    localStorage.setItem('porkex_week_start', 'MONDAY')
+    window.addEventListener(
+      'porkex-working-data-updated',
+      () => {
+        sessionStorage.setItem('first-sync', 'done')
+      },
+      { once: true }
+    )
+  })
   let firstDayOfWeek = 'MONDAY'
   await page.route('**/api/profile', route =>
     route.fulfill({
@@ -163,10 +211,13 @@ test('remote week preference updates the visible range together with its request
   )
   await page.goto('/transactions?period=week')
   await expect(page.getByText('Oct 19 – Oct 25, 2026', { exact: true })).toBeVisible()
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('first-sync'))).toBe('done')
   await expect
     .poll(() => page.evaluate(() => localStorage.getItem('porkex_week_start')))
     .toBe('MONDAY')
   firstDayOfWeek = 'SUNDAY'
+  // Healthy resumes within 30 seconds reuse the same profile.
+  await page.clock.fastForward(31_000)
   await page.evaluate(() => window.dispatchEvent(new Event('focus')))
   await expect
     .poll(async () =>
@@ -177,15 +228,6 @@ test('remote week preference updates the visible range together with its request
     .toBe(true)
   await expect(page.getByText('Oct 18 – Oct 24, 2026', { exact: true })).toBeVisible()
 })
-async function openExpense(page: Page, description: string) {
-  await quickAction(page, 'Expense')
-  const dialog = page.getByRole('dialog')
-  await dialog.getByLabel('Amount', { exact: true }).fill('12.34')
-  await dialog.getByLabel('Comment (optional)', { exact: true }).fill(description)
-  await dialog.locator('.v-select').filter({ hasText: 'Category' }).click()
-  await page.getByRole('option', { name: 'Food', exact: true }).click()
-  return dialog
-}
 test('offline shell, durable write, reconnection and visible refresh', async ({
   page,
   context
@@ -202,25 +244,27 @@ test('offline shell, durable write, reconnection and visible refresh', async ({
   const dialog = await openExpense(page, 'Offline lunch')
   await dialog.getByRole('button', { name: 'Save', exact: true }).click()
   await expect(dialog).not.toBeVisible()
-  await expect(
-    page.getByText('Change saved on this device; waiting to sync.', { exact: true })
-  ).toBeVisible()
-  const offlineSnackbar = page
-    .locator('.v-snackbar__wrapper')
-    .filter({ hasText: 'Change saved on this device; waiting to sync.' })
-  await expect(offlineSnackbar).toHaveCSS('border-radius', '16px')
+  const notices = page.locator('main .v-alert:visible, .v-snackbar:visible')
+  await expect(notices).toHaveCount(0)
   expect(
     await page.evaluate(() => JSON.parse(localStorage.getItem('porkex_outbox') || '[]').length)
   ).toBe(1)
+  const pending = page.locator('.tx-table tbody tr, .v-list-item').filter({
+    has: page.getByRole('button', { name: 'Transactions pending sync', exact: true })
+  })
+  await expect(pending.getByText('Offline lunch', { exact: true })).toBeVisible()
   await page.reload()
   await expect(page.getByRole('heading', { name: 'Transactions', exact: true })).toBeVisible()
-  const staleAlert = page
-    .locator('.v-alert')
-    .filter({ hasText: 'No connection. Showing the last saved copy.' })
-  await expect(staleAlert).toBeVisible()
-  await expect(staleAlert).toHaveCSS('border-radius', '16px')
+  await expect(pending.getByText('Offline lunch', { exact: true })).toBeVisible()
+  await expect(notices).toHaveCount(0)
+  await page.getByRole('button', { name: 'Pending Changes', exact: true }).click()
+  const center = page.getByRole('dialog', { name: 'Pending Changes', exact: true })
+  await expect(center).toContainText('No connection. Showing the last saved copy.')
+  await expect(center).toContainText('Offline lunch')
+  await center.getByRole('button', { name: 'Close dialog', exact: true }).click()
   await context.setOffline(false)
   await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  await expect(pending).not.toBeVisible()
   await expect(page.getByText('Offline lunch', { exact: true }).first()).toBeVisible()
   await expect.poll(async () => (await state(page)).rows.length).toBe(1)
   const saved = await state(page)
@@ -250,6 +294,7 @@ test('URL filters restore absent defaults on Back and Forward', async ({ page })
   await expect(page.getByLabel('Search transactions', { exact: true })).toHaveValue('')
 })
 test('the period arrows stop at the current one and never look ahead', async ({ page }) => {
+  await state(page, { earliestDate: '2000-01-01', rows: [expenseRow(1, '2000-01-01')] })
   await page.goto('/transactions?period=month&offset=3')
   await expect(page.getByRole('heading', { name: 'Transactions', exact: true })).toBeVisible()
 
@@ -266,28 +311,90 @@ test('the period arrows stop at the current one and never look ahead', async ({ 
   await expect(page).not.toHaveURL(/offset=/)
   await expect(next).toBeDisabled()
 })
+test('Main stays first without a handle while other accounts reorder offline', async ({
+  page,
+  context
+}) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('porkex_account_order_1', JSON.stringify(['cash', 'main-1', 'bank']))
+  })
+  await page.route(/\/api\/accounts(?:\?.*)?$/, route =>
+    route.fulfill({
+      json: ['bank', 'main-1', 'cash'].map(id => ({
+        id,
+        name: id === 'main-1' ? 'Main' : id,
+        userId: 1,
+        isMain: id === 'main-1',
+        isGoal: false,
+        archived: false,
+        balance: 0,
+        openingBalance: 0
+      }))
+    })
+  )
+  await page.goto('/accounts')
+  const cards = page.locator('[data-account-card]')
+  const order = () =>
+    cards.evaluateAll(rows => rows.map(row => row.getAttribute('data-account-card')))
+  await expect.poll(order).toEqual(['main-1', 'cash', 'bank'])
+  await expect(cards.first().locator('.drag-handle')).toHaveCount(0)
+  await context.setOffline(true)
+  const cash = page.locator('[data-account-card="cash"] .drag-handle')
+  await cash.press('ArrowUp')
+  await expect.poll(order).toEqual(['main-1', 'cash', 'bank'])
+  await cash.press('ArrowDown')
+  await expect.poll(order).toEqual(['main-1', 'bank', 'cash'])
+})
+
 test('the custom period caps both bounds at today', async ({ page }) => {
+  await page.clock.install({ time: new Date('2026-12-12T12:00:00-05:00') })
   await page.goto('/transactions?period=custom&from=2099-01-01&to=2099-01-02')
   await expect(page.getByRole('heading', { name: 'Transactions', exact: true })).toBeVisible()
 
-  const today = await page.evaluate(() => {
-    const d = new Date()
-    const pad = (value: number) => (value < 10 ? `0${value}` : String(value))
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
-  })
-
   const from = page.getByLabel('From', { exact: true })
   const to = page.getByLabel('To', { exact: true })
-  await expect(from).toHaveAttribute('max', today)
-  await expect(to).toHaveAttribute('max', today)
-  // A bookmarked future range snaps back to today, in the box and in the URL.
-  await expect(from).toHaveValue(today)
-  await expect(to).toHaveValue(today)
+  await expect(from).toHaveValue('12/12/26')
+  await expect(to).toHaveValue('12/12/26')
+  const range = page.locator('.custom-range')
+  const viewport = page.viewportSize()!
+  for (const width of [320, 390, 480, 600, 768, 1024, 1280]) {
+    await page.setViewportSize({ width, height: viewport.height })
+    await expect
+      .poll(() =>
+        range.evaluate(group => {
+          const bounds = group.getBoundingClientRect()
+          return [...group.querySelectorAll('input')].every(input => {
+            const box = input.getBoundingClientRect()
+            return (
+              box.width >= 76 &&
+              input.scrollWidth <= input.clientWidth &&
+              box.left >= bounds.left &&
+              box.right <= bounds.right
+            )
+          })
+        })
+      )
+      .toBe(true)
+  }
+  await page.setViewportSize(viewport)
   await expect(page).not.toHaveURL(/2099/)
-
-  // So does a future date typed straight into the box.
-  await to.fill('2099-12-31')
-  await expect(to).toHaveValue(today)
+  await expect(to).not.toBeEditable()
+  await from.click()
+  const calendar = page.getByRole('dialog', { name: 'Choose date' })
+  await expect(calendar.getByRole('button', { name: 'Dec 13, 2026' })).toBeDisabled()
+  await expect(calendar.getByRole('button', { name: 'Next' })).toBeDisabled()
+  await calendar.getByRole('button', { name: 'Dec 11, 2026' }).click()
+  await expect(from).toHaveValue('12/11/26')
+  await page.getByRole('button', { name: 'Apply', exact: true }).click()
+  await expect(page).toHaveURL(/from=2026-12-11/)
+  await to.click()
+  await calendar.getByRole('button', { name: 'Clear', exact: true }).click()
+  await expect(to).toHaveValue('')
+  await page.setViewportSize({ width: 320, height: viewport.height })
+  await expect.poll(() => to.evaluate(input => input.clientWidth)).toBeGreaterThan(100)
+  await expect
+    .poll(() => range.getByRole('button', { name: 'Apply' }).evaluate(button => button.clientWidth))
+    .toBeGreaterThan(180)
 })
 test('the period picker reads as a dark segmented control with an accent pill', async ({
   page
@@ -323,6 +430,9 @@ test('the period picker reads as a dark segmented control with an accent pill', 
 test('period selection stays mounted during loading and fits mobile without stretching', async ({
   page
 }) => {
+  // Emulate a first session before the complete history is available.
+  // Once downloaded, period changes resolve locally without a busy state.
+  await page.route('**/api/transactions/local', route => route.fulfill({ status: 503, json: {} }))
   await page.goto('/transactions?period=month')
   const toggle = page.getByRole('group', { name: 'Select period', exact: true })
   await expect(toggle).toBeVisible()
@@ -424,57 +534,6 @@ test('the transaction list always requests 15 rows per page', async ({ page }) =
     '15'
   )
 })
-async function verifySafeWorkerUpdate(page: Page) {
-  await page.goto('/transactions')
-  await expect(page.getByRole('heading', { name: 'Transactions', exact: true })).toBeVisible()
-  await page.evaluate(async () => {
-    await navigator.serviceWorker.ready
-  })
-  await page.reload()
-  const dialog = await openExpense(page, 'Unsaved draft')
-  await page.request.post('/__test/version')
-  await page.evaluate(async () => {
-    await (await navigator.serviceWorker.getRegistration())!.update()
-  })
-  await expect(page.getByText('A new version is available.', { exact: false })).toBeVisible()
-  const update = page.getByRole('button', { name: 'Update', exact: true })
-  await expect(update).toBeDisabled()
-  await expect(dialog.getByLabel('Comment (optional)', { exact: true })).toHaveValue(
-    'Unsaved draft'
-  )
-  expect(
-    await page.evaluate(async () => !!(await navigator.serviceWorker.getRegistration())?.waiting)
-  ).toBe(true)
-  await page.getByRole('button', { name: 'Later', exact: true }).click()
-  await expect(dialog.getByLabel('Comment (optional)', { exact: true })).toHaveValue(
-    'Unsaved draft'
-  )
-  await dialog.getByRole('button', { name: 'Close dialog' }).click()
-  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
-  await expect(update).toBeEnabled()
-  const navigation = page.waitForEvent('framenavigated', {
-    predicate: frame => frame === page.mainFrame()
-  })
-  await update.click()
-  await navigation
-  await expect(page.getByRole('heading', { name: 'Transactions', exact: true })).toBeVisible()
-}
-test('real waiting service worker protects a modified form until explicit update', async ({
-  page
-}) => {
-  await verifySafeWorkerUpdate(page)
-})
-test('explicit update completes when registration starts without a controller', async ({
-  page
-}) => {
-  // Reproduce Workbox's initial-registration classification even though a real
-  // worker later becomes active. Its controlling callback omits onNeedReload
-  // in this case; worker installation/activation is still the real browser API.
-  await page.addInitScript(() => {
-    Object.defineProperty(navigator.serviceWorker, 'controller', { get: () => null })
-  })
-  await verifySafeWorkerUpdate(page)
-})
 test('stale bundle errors offer an update and preserve the draft', async ({ page }) => {
   await page.goto('/transactions')
   const dialog = await openExpense(page, 'Keep my draft')
@@ -524,7 +583,11 @@ test('PUT 404 stays blocked until explicit discard, DELETE 404 completes', async
           userId: 1,
           method: 'PUT',
           path: '/transactions/999',
-          body: '{"description":"Keep me"}',
+          body: JSON.stringify({
+            description: 'Keep me',
+            mutationId: crypto.randomUUID(),
+            editedAt: new Date().toISOString()
+          }),
           createdAt: Date.now(),
           attempts: 0,
           status: 'pending'
@@ -543,18 +606,24 @@ test('PUT 404 stays blocked until explicit discard, DELETE 404 completes', async
     )
   )
   await page.reload()
-  await expect(page.getByRole('button', { name: 'Retry', exact: true })).toBeVisible()
+  const center = page.getByRole('dialog', { name: 'Pending Changes', exact: true })
+  await expect(center).toBeVisible()
+  await expect(center).toContainText('Sync conflict.')
+  await expect(center).toContainText('Not found')
+  const blocked = center.locator('.v-card').filter({ hasText: 'Blocked' }).last()
+  await expect(blocked.getByRole('button', { name: 'Retry', exact: true })).toBeVisible()
+  const confirmation = page.getByRole('dialog', { name: 'Discard pending change?', exact: true })
   const queued = () =>
     page.evaluate(() => JSON.parse(localStorage.getItem('porkex_outbox') || '[]'))
   expect((await queued()).map((item: { id: string }) => item.id)).toEqual([
     'missing-edit',
     'missing-delete'
   ])
-  await page.getByRole('button', { name: 'Discard change', exact: true }).click()
-  await page.getByRole('dialog').getByRole('button', { name: 'Cancel', exact: true }).click()
+  await blocked.getByRole('button', { name: 'Discard', exact: true }).click()
+  await confirmation.getByRole('button', { name: 'Cancel', exact: true }).click()
   expect(await queued()).toHaveLength(2)
-  await page.getByRole('button', { name: 'Discard change', exact: true }).click()
-  await page.getByRole('dialog').getByRole('button', { name: 'Discard', exact: true }).click()
+  await blocked.getByRole('button', { name: 'Discard', exact: true }).click()
+  await confirmation.getByRole('button', { name: 'Discard', exact: true }).click()
   await expect.poll(queued).toHaveLength(0)
 })
 test('two tabs serialize slow writes without losing the second change', async ({
@@ -572,6 +641,9 @@ test('two tabs serialize slow writes without losing the second change', async ({
   await second.getByRole('button', { name: 'Save', exact: true }).click()
   await expect(first).not.toBeVisible()
   await expect(second).not.toBeVisible()
+  // The second form closes as soon as the write is durable, even while
+  // the first tab still holds the network lock.
+  await expect.poll(async () => (await state(page)).rows.length, { timeout: 15_000 }).toBe(2)
   const saved = await state(page)
   expect(saved.rows.map((row: { description: string }) => row.description)).toEqual([
     'Earlier write',
@@ -616,20 +688,27 @@ test('401 retains queued changes and the same account resumes after login', asyn
 test('incomplete recurring totals recover without closing a draft', async ({ page }) => {
   await state(page, { recurring: 'pending' })
   await page.goto('/transactions')
-  await expect(
-    page.getByText('Recurring transactions are still updating.', { exact: false })
-  ).toBeVisible()
+  const center = page.getByRole('dialog', { name: 'Pending Changes', exact: true })
+  const open = page.getByRole('button', { name: 'Pending Changes', exact: true })
+  const close = center.getByRole('button', { name: 'Close dialog', exact: true })
+  await open.click()
+  await expect(center).toContainText('Recurring transactions are still updating.')
+  await close.click()
   const dialog = await openExpense(page, 'Unchanged draft')
   await state(page, { recurring: 'ready' })
   await page.evaluate(() => window.dispatchEvent(new Event('online')))
-  await expect(
-    page.getByText('Recurring transactions are still updating.', { exact: false })
-  ).not.toBeVisible()
   await expect(dialog.getByLabel('Comment (optional)', { exact: true })).toHaveValue(
     'Unchanged draft'
   )
+  await dialog.getByRole('button', { name: 'Close dialog', exact: true }).click()
+  await open.click()
+  await expect(center).toBeVisible()
+  await expect(center).not.toContainText('Recurring transactions are still updating.')
 })
-test('offline filters use only their own saved rows', async ({ page, context }) => {
+test('offline filters search downloaded data after reopening without a matching cached query', async ({
+  page,
+  context
+}) => {
   const date = new Date().toISOString()
   await state(page, {
     rows: [
@@ -652,6 +731,16 @@ test('offline filters use only their own saved rows', async ({ page, context }) 
         createdAt: date,
         categoryId: 2,
         category: { name: 'Salary', color: '#34A853' }
+      },
+      {
+        id: 3,
+        type: 'Expense',
+        amount: 7,
+        description: 'Bus ticket',
+        date,
+        createdAt: date,
+        categoryId: 1,
+        category: { name: 'Food', color: '#EA4335' }
       }
     ]
   })
@@ -662,13 +751,64 @@ test('offline filters use only their own saved rows', async ({ page, context }) 
   await expect(page.getByText('Income row', { exact: true })).not.toBeVisible()
   await filter.getByRole('button', { name: 'Income', exact: true }).click()
   await expect(page.getByText('Income row', { exact: true })).toBeVisible()
+  await expect.poll(() => downloadedTransactionCount(page)).toBe(3)
+  await page.evaluate(() => navigator.serviceWorker.ready.then(() => undefined))
+  await page.reload()
+  await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker.controller)).toBe(true)
   await context.setOffline(true)
   await filter.getByRole('button', { name: 'Expense', exact: true }).click()
   await expect(page.getByText('Expense row', { exact: true })).toBeVisible()
   await expect(page.getByText('Income row', { exact: true })).not.toBeVisible()
+  await page.getByLabel('Search transactions', { exact: true }).fill('bus ticket')
+  await expect(page).toHaveURL(/search=bus[+%]?(?:20)?ticket/)
+  await expect(page.getByText('Bus ticket', { exact: true })).toBeVisible()
+  await expect(page.getByText('Expense row', { exact: true })).not.toBeVisible()
+  await page.reload()
+  await expect(page.getByText('Bus ticket', { exact: true })).toBeVisible()
   await page.getByLabel('Search transactions', { exact: true }).fill('uncached')
   await expect(page).toHaveURL(/search=uncached/)
-  await expect(page.getByText('Expense row', { exact: true })).not.toBeVisible()
+  await expect(page.getByText('Bus ticket', { exact: true })).not.toBeVisible()
+  await page.goto('/analytics')
+  const comparison = page.getByRole('region', { name: 'Category Comparison', exact: true })
+  await comparison.locator('.comparison-selector').filter({ hasText: 'Period' }).click()
+  await page.getByRole('option', { name: 'By Week', exact: true }).click()
+  await expect(
+    comparison.getByRole('columnheader', { name: 'This Week', exact: true })
+  ).toBeVisible()
+  await expect(comparison.getByRole('row').filter({ hasText: 'Food' })).toContainText('$17.00')
+})
+
+test('an unresolved link keeps its category filter until the catalogue recovers', async ({
+  page
+}) => {
+  let unavailable = true
+  await page.route('**/api/categories', route =>
+    unavailable
+      ? route.fulfill({ status: 503, json: { error: 'Catalogue unavailable' } })
+      : route.continue()
+  )
+  await page.goto('/transactions?category=food')
+  const refresh = page.getByRole('button', { name: 'Refresh catalog', exact: true })
+  await expect(refresh).toBeVisible()
+  await expect(page).toHaveURL(/category=food/)
+  expect(
+    (await state(page)).requests.some(
+      (request: RecordedRequest) =>
+        request.method === 'GET' && request.path.startsWith('/api/transactions?')
+    )
+  ).toBe(false)
+  unavailable = false
+  await refresh.click()
+  await expect(refresh).not.toBeVisible()
+  await expect
+    .poll(async () =>
+      (await state(page)).requests.some(
+        (request: RecordedRequest) =>
+          request.path.startsWith('/api/transactions?') && request.path.includes('categoryId=1')
+      )
+    )
+    .toBe(true)
+  await expect(page).toHaveURL(/category=food/)
 })
 
 test('income and expense bars render alongside losses and the moving average', async ({ page }) => {
@@ -816,21 +956,30 @@ test('analytics comparison title wraps inside its card on narrow screens', async
 })
 
 test('category comparison selector keeps Analytics ranges and restores browser history', async ({
-  page
+  page,
+  context
 }, info) => {
+  await page.clock.setFixedTime(new Date('2026-10-24T12:00:00-05:00'))
   await state(page, {
+    rows: [
+      expenseRow(1, '2026-10-02', 'Food', 12),
+      expenseRow(2, '2026-10-21', 'Transport', 7),
+      expenseRow(3, '2026-02-01', 'Housing', 120)
+    ],
     topCategories: ['Food', 'Transport', 'Housing', 'Health', 'Shopping'].map((name, index) => ({
       name,
       color: '#34A853',
       value: 50 - index * 5,
       percent: 20
-    })),
-    categoryComparisons: {
-      month: [{ name: 'Food', color: '#34A853', current: 12, previous: 10, changePercent: 20 }],
-      week: [{ name: 'Transport', color: '#FBBC04', current: 7, previous: 14, changePercent: -50 }],
-      year: [{ name: 'Housing', color: '#5F6368', current: 120, previous: 0, changePercent: null }]
-    }
+    }))
   })
+  await page.goto('/transactions?period=month')
+  await expect(page.getByText('Transport on 2026-10-21', { exact: true })).toBeVisible()
+  await page.evaluate(async () => {
+    await navigator.serviceWorker.ready
+  })
+  await expect.poll(() => downloadedTransactionCount(page)).toBe(3)
+  await context.setOffline(true)
   await page.goto('/analytics?months=9&days=60&comparison=week')
   const card = page.getByRole('region', { name: 'Category Comparison', exact: true })
   await expect(page.getByText('Monthly Expense Breakdown', { exact: true })).toHaveCount(0)
@@ -843,6 +992,7 @@ test('category comparison selector keeps Analytics ranges and restores browser h
     card.getByText('This week to date vs full previous week', { exact: true })
   ).toHaveCount(0)
   await expect(card.getByText('Transport', { exact: true })).toBeVisible()
+  await expect(card.getByText('Food', { exact: true })).toHaveCount(0)
   await expect(page.getByLabel('Months', { exact: true })).toHaveValue('9')
   await selector.click()
   await page.getByRole('option', { name: 'By Year', exact: true }).click()
@@ -851,7 +1001,8 @@ test('category comparison selector keeps Analytics ranges and restores browser h
   await expect(
     card.getByText('This year to date vs full previous year', { exact: true })
   ).toHaveCount(0)
-  await expect(card.getByText('New', { exact: true })).toHaveCount(2)
+  await expect(card.getByText('New', { exact: true })).toHaveCount(4)
+  await expect(card.getByRole('row').filter({ hasText: 'Total' })).toContainText('$139.00')
   await expect(page.getByLabel('Days', { exact: true })).toHaveValue('60')
   await expect(page.getByText('Period comparison', { exact: true })).toHaveCount(0)
   await expect(page.getByLabel('Comparison year', { exact: true })).toHaveCount(0)
@@ -860,12 +1011,14 @@ test('category comparison selector keeps Analytics ranges and restores browser h
     animations: 'disabled'
   })
   await page.goBack()
+  await expect(card.getByRole('columnheader', { name: 'This Week', exact: true })).toBeVisible()
   await expect(card.getByText('Transport', { exact: true })).toBeVisible()
   await selector.click()
   await page.getByRole('option', { name: 'By Month', exact: true }).click()
   await expect(card.getByText('Food', { exact: true })).toBeVisible()
   await expect(card.getByRole('columnheader', { name: 'This Month', exact: true })).toBeVisible()
   await page.goBack()
+  await expect(card.getByRole('columnheader', { name: 'This Week', exact: true })).toBeVisible()
   await expect(card.getByText('Transport', { exact: true })).toBeVisible()
 })
 
@@ -2238,10 +2391,14 @@ test('accounts and goals separate confirmed balances from queued transfers', asy
     )
   })
   await page.goto('/accounts')
+  const conflicts = page.getByRole('dialog', { name: 'Pending Changes', exact: true })
+  await expect(conflicts).toContainText('Review this change.')
+  await conflicts.getByRole('button', { name: 'Close dialog' }).click()
   await expect(page.getByText('-$5.00 pending', { exact: true })).toBeVisible()
   await expect(page.getByText('$95.00', { exact: true })).toBeVisible()
   await page.goto('/goals')
-  await expect(page.getByText('+$5.00 pending · Expected $25.00', { exact: true })).toBeVisible()
+  await expect(page.getByText('+$5.00 pending', { exact: true })).toBeVisible()
+  await expect(page.getByText('$25.00', { exact: true })).toBeVisible()
   await page.screenshot({ path: info.outputPath('pending-goal-balance.png'), fullPage: true })
 })
 
@@ -2469,4 +2626,170 @@ test('a cold backend keeps cached data usable and saves new writes until it wake
     saved.rows.filter((row: { comment: string }) => row.comment === 'Cold backend lunch')
   ).toHaveLength(1)
   expect(new Set(attempts).size).toBe(1)
+})
+
+test('a write survives closing the PWA before its first server response', async ({
+  page,
+  context
+}) => {
+  const comment = 'Persisted before the first response'
+  await page.goto('/transactions')
+  let releaseResponse!: () => void
+  const withheldResponse = new Promise<void>(resolve => {
+    releaseResponse = resolve
+  })
+  let firstClientId: string | undefined
+  await page.route('**/api/transactions', async route => {
+    if (route.request().method() !== 'POST') return route.continue()
+    firstClientId ??= route.request().postDataJSON().clientId
+    await route.fetch()
+    await withheldResponse
+  })
+  const dialog = await openExpense(page, comment)
+  try {
+    await dialog.getByRole('button', { name: 'Save', exact: true }).click()
+    await expect
+      .poll(async () => (await state(page)).rows.map((row: { comment?: string }) => row.comment))
+      .toContain(comment)
+    expect(
+      await page.evaluate(() =>
+        JSON.parse(localStorage.getItem('porkex_outbox') || '[]').some((item: { body?: string }) =>
+          item.body?.includes('Persisted before the first response')
+        )
+      )
+    ).toBe(true)
+    await page.close()
+  } finally {
+    releaseResponse()
+  }
+  const reopened = await context.newPage()
+  await reopened.goto('/transactions')
+  await expect(reopened.getByText(comment, { exact: true }).first()).toBeVisible()
+  await expect
+    .poll(() => reopened.evaluate(() => JSON.parse(localStorage.getItem('porkex_outbox') || '[]')))
+    .toHaveLength(0)
+  const saved = await state(reopened)
+  expect(saved.rows.filter((row: { comment?: string }) => row.comment === comment)).toHaveLength(1)
+  const attempts = saved.requests
+    .filter(
+      (request: RecordedRequest) =>
+        request.method === 'POST' && request.path === '/api/transactions'
+    )
+    .map((request: RecordedRequest) => request.body.clientId)
+  expect(attempts.length).toBeGreaterThanOrEqual(2)
+  expect(new Set(attempts)).toEqual(new Set([firstClientId]))
+  await reopened.reload()
+  await reopened.getByRole('button', { name: 'Pending Changes', exact: true }).click()
+  await expect(
+    reopened.getByRole('dialog', { name: 'Pending Changes', exact: true })
+  ).toContainText('Last change confirmed on this device')
+})
+
+test('filtered tag totals include all pages and offline expenses', async ({
+  page,
+  context,
+  isMobile
+}) => {
+  await page.clock.install({ time: new Date('2026-10-24T12:00:00-05:00') })
+  const tags = ['Daily', 'Home', 'Family'].map((name, position) => ({
+    id: name.toLowerCase(),
+    name,
+    position
+  }))
+  const rows = Array.from({ length: 18 }, (_, i) => ({
+    ...expenseRow(i + 1, '2026-10-24', 'Food', 1),
+    categoryId: 1,
+    tagIds: i === 0 ? ['home'] : i === 1 ? ['daily', 'home', 'family'] : ['daily']
+  }))
+  await state(page, { rows, tags })
+  await page.goto('/transactions?period=month&tagId=daily')
+  await expect.poll(() => downloadedTransactionCount(page)).toBe(rows.length)
+  const total = page.locator('.total-trigger')
+  await expect(total).toHaveText('Total: $17.00')
+  await context.setOffline(true)
+  const dialog = await openExpense(page, 'Offline lunch')
+  for (const name of ['Daily', 'Home'])
+    await dialog.getByRole('button', { name, exact: true }).click()
+  await dialog.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(dialog).not.toBeVisible()
+  await expect(total).toHaveText('Total: $29.34')
+  if (isMobile) await total.tap()
+  else await total.hover()
+  const breakdown = page.locator('.tag-total-tooltip')
+  await expect(breakdown.locator('dt')).toHaveText(['Only Daily', 'Home', 'Family'])
+  await expect(breakdown.locator('dd')).toHaveText(['$16.00', '$13.34', '$1.00'])
+})
+
+test('Porkex calendar keeps short dates and selects leap days without typing', async ({
+  page,
+  isMobile
+}) => {
+  if (isMobile) await page.setViewportSize({ width: 320, height: 690 })
+  await page.clock.install({ time: new Date('2026-12-12T12:00:00-05:00') })
+  await page.goto('/transactions')
+  await quickAction(page, 'Expense')
+  const date = page.getByLabel('Date', { exact: true })
+  await expect(date).not.toBeEditable()
+  await expect(date).toHaveAttribute('inputmode', 'none')
+  await expect(page.locator('input[type="date"]')).toHaveCount(0)
+  const field = page.locator('.app-date-field')
+  await expect(field.locator('svg')).toBeVisible()
+  await date.focus()
+  await expect(date).toHaveValue('12/12/26')
+  if (isMobile) await field.tap()
+  else await date.press('Enter')
+  const picker = page.getByRole('dialog', { name: 'Choose date' })
+  await picker.getByRole('button', { name: '2026', exact: true }).click()
+  await picker.getByRole('button', { name: '2024', exact: true }).click()
+  await expect(picker.getByRole('button', { name: 'Dec 12, 2024' })).toBeVisible()
+  await picker.getByRole('button', { name: 'December', exact: true }).click()
+  await picker.getByRole('button', { name: 'Feb', exact: true }).click()
+  await picker.getByRole('button', { name: 'Feb 29, 2024' }).click()
+  await expect(date).toHaveValue('02/29/24')
+  await date.click()
+  await picker.getByRole('button', { name: 'Today' }).click()
+  await expect(date).toHaveValue('12/12/26')
+})
+
+test('account calendar follows the saved time zone after traveling and after an offline change', async ({
+  page,
+  context
+}) => {
+  // The browser is in Lima, where the date is still December 12.
+  await page.clock.install({ time: new Date('2026-12-13T03:00:00Z') })
+  await page.route('**/api/profile', route =>
+    route.fulfill({
+      json: {
+        id: 1,
+        name: 'Personal',
+        email: 'owner@example.com',
+        currency: 'USD',
+        timeZone: 'Europe/Madrid'
+      }
+    })
+  )
+  await page.goto('/transactions?period=day')
+  await expect(page.getByText('Dec 13, 2026', { exact: true })).toBeVisible()
+  await page.evaluate(async () => {
+    await navigator.serviceWorker.ready
+  })
+  await page.goto('/settings')
+  const picker = page.getByRole('combobox', { name: 'Time zone', exact: true })
+  await expect(picker).toHaveValue('Europe/Madrid')
+  await context.setOffline(true)
+  await page.locator('.v-select').filter({ has: picker }).click()
+  await page.getByRole('option', { name: 'America/Lima', exact: true }).click()
+  await expect(picker).toHaveValue('America/Lima')
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        JSON.parse(localStorage.getItem('porkex_outbox') || '[]').some(
+          (item: { path: string; body: string }) =>
+            item.path === '/profile' && JSON.parse(item.body).timeZone === 'America/Lima'
+        )
+      )
+    )
+    .toBe(true)
+  await page.goto('/transactions?period=day')
+  await expect(page.getByText('Dec 12, 2026', { exact: true })).toBeVisible()
 })

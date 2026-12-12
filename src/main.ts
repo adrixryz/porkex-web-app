@@ -5,4 +5,7 @@ import App from './App.vue'
 import vuetify from './plugins/vuetify'
 import router from './router'
 
-createApp(App).use(vuetify).use(router).mount('#app')
+import { prepareBackground } from './utils/backgroundSync'
+void prepareBackground()
+  .catch(() => {})
+  .then(() => createApp(App).use(vuetify).use(router).mount('#app'))

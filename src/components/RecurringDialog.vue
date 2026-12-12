@@ -81,29 +81,20 @@
 
         <v-row dense>
           <v-col cols="6">
-            <AppTextField
-              v-model="form.startDate"
-              :label="translate('Starts')"
-              type="date"
-            ></AppTextField>
+            <AppDateField v-model="form.startDate" :label="translate('Starts')" />
           </v-col>
           <v-col cols="6">
-            <AppTextField
+            <AppDateField
               v-model="form.endDate"
               :label="translate('Ends (optional)')"
-              type="date"
               :min="form.startDate || undefined"
               clearable
-            ></AppTextField>
+            />
           </v-col>
         </v-row>
 
-        <div v-if="startsInPast" class="text-caption text-on-surface-variant">
-          {{
-            translate(
-              'Past dates are not backfilled: the rule starts at the next occurrence from today.'
-            )
-          }}
+        <div v-if="startsByToday" class="text-caption text-on-surface-variant">
+          {{ translate('The first transaction is scheduled for the next occurrence after today.') }}
         </div>
 
         <v-alert
@@ -148,6 +139,7 @@
 </template>
 
 <script setup lang="ts">
+import { useProjectedCategories } from '@/composables/useProjectedCatalog'
 import { t as translate } from '@/i18n'
 import AppFormFields from '@/components/ui/AppFormFields.vue'
 import AppSegmentedControl from '@/components/ui/AppSegmentedControl.vue'
@@ -164,10 +156,11 @@ import AppButton from '@/components/ui/AppButton.vue'
 import AppDialog from '@/components/ui/AppDialog.vue'
 import AppSelect from '@/components/ui/AppSelect.vue'
 import AppTextField from '@/components/ui/AppTextField.vue'
+import AppDateField from '@/components/ui/AppDateField.vue'
 import { api, fetchJson, isQueuedResponse } from '@/utils/api'
 import { useAsyncData } from '@/composables/useAsyncData'
 import { fromDateInput, toDateInput, todayInput } from '@/utils/date'
-import { unitLabel } from '@/utils/recurring'
+import { rulePath, unitLabel } from '@/utils/recurring'
 import type { Category, RecurringFrequency, RecurringRule, TxType } from '@/types'
 
 const props = withDefaults(
@@ -214,13 +207,14 @@ useUnsavedChanges(
 // Same shared read cache as the transaction dialog: opening this form offline
 // still shows the last known categories.
 const {
-  data: categories,
+  data: confirmedCategories,
   error: categoriesError,
   run: fetchCategories
 } = useAsyncData<Category[]>(signal => fetchJson<Category[]>('/categories', { signal }), [], {
   cacheKey: '/categories'
 })
 
+const categories = useProjectedCategories(confirmedCategories)
 const isEditing = computed(() => !!props.rule)
 const isIncome = computed(() => form.value.type === 'Income')
 const categoryOptions = computed(() => categories.value.filter(c => c.type === form.value.type))
@@ -238,7 +232,9 @@ const frequencyOptions = computed(() =>
 // maximum (MAX_RECURRING_INTERVAL on the backend).
 const MAX_INTERVAL = 24
 
-const startsInPast = computed(() => !!form.value.startDate && form.value.startDate < todayInput())
+const startsByToday = computed(
+  () => !isEditing.value && !!form.value.startDate && form.value.startDate <= todayInput()
+)
 
 const isValid = computed(() => {
   const interval = Number(form.value.interval)
@@ -317,7 +313,7 @@ const submit = async () => {
   submitting.value = true
   error.value = ''
 
-  const url = isEditing.value ? `/recurring/${props.rule!.id}` : '/recurring'
+  const url = props.rule ? rulePath(props.rule) : '/recurring'
   const method = isEditing.value ? 'PUT' : 'POST'
 
   try {
@@ -325,6 +321,7 @@ const submit = async () => {
       method,
       body: JSON.stringify({
         ...(!isEditing.value ? { clientId: clientId.value } : {}),
+        effectiveDay: todayInput(),
         type: form.value.type,
         amount: Number(form.value.amount),
         description: form.value.description.trim(),

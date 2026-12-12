@@ -14,27 +14,26 @@
           v-if="favoriteMode"
           v-model="form.name"
           :label="translate('Favorite name')"
-          autofocus
+          :autofocus="!favorite && form.name.trim() === ''"
           maxlength="60"
           :rules="[(value: unknown) => validCatalogName(value, 60) || translate(catalogNameHint)]"
         />
-        <div class="amount-date-row">
+        <div :class="{ 'amount-date-row': !favoriteMode }">
           <div>
             <AppMoneyField
               v-model="form.amount"
               :step-label="isIncome ? translate('income amount') : translate('expense amount')"
-              :autofocus="!favoriteMode"
+              autofocus
             />
           </div>
-          <div>
-            <AppTextField
+          <div v-if="!favoriteMode">
+            <AppDateField
               v-model="form.date"
               :label="translate('Date')"
-              type="date"
               :max="occurrence ? undefined : todayInput()"
               :readonly="!!occurrence"
               hide-details="auto"
-            ></AppTextField>
+            />
           </div>
         </div>
 
@@ -112,6 +111,7 @@
 </template>
 
 <script setup lang="ts">
+import { useProjectedCategories } from '@/composables/useProjectedCatalog'
 import { t as translate } from '@/i18n'
 import AppFormFields from '@/components/ui/AppFormFields.vue'
 import AppMoneyField from '@/components/ui/AppMoneyField.vue'
@@ -128,8 +128,14 @@ import CategorySelect from '@/components/CategorySelect.vue'
 import AppButton from '@/components/ui/AppButton.vue'
 import AppDialog from '@/components/ui/AppDialog.vue'
 import AppTextField from '@/components/ui/AppTextField.vue'
+import AppDateField from '@/components/ui/AppDateField.vue'
+import { pendingMovement } from '@/composables/usePendingActivity'
+import { revisePending, type QueuedMutation } from '@/utils/outbox'
+import { WORKING_DATA_DIRTY } from '@/utils/offlineStatus'
+import { mutationError } from '@/utils/validation'
 import { api, fetchJson, isQueuedResponse } from '@/utils/api'
 import { useAsyncData } from '@/composables/useAsyncData'
+import { rulePath } from '@/utils/recurring'
 import { fromDateInput, toDateInput, todayInput, formatDateTime } from '@/utils/date'
 import type { Category, Transaction, MovementDraft, Favorite } from '@/types'
 
@@ -138,16 +144,18 @@ const props = withDefaults(
     modelValue: boolean
     type?: 'Income' | 'Expense'
     transaction?: Transaction | null
+    pending?: QueuedMutation | null
     draft?: MovementDraft | null
     favorite?: Favorite | null
     favoriteMode?: boolean
     defaultAccountId?: string
     categories?: Category[]
-    occurrence?: { ruleId: number; date: string }
+    occurrence?: { ruleId: number; clientId?: string | null; date: string }
   }>(),
   {
     type: 'Expense',
     transaction: null,
+    pending: null,
     draft: null,
     favorite: null,
     favoriteMode: false,
@@ -194,7 +202,9 @@ const {
   cacheKey: '/categories'
 })
 
-const isEditing = computed(() => !!props.transaction || (props.favoriteMode && !!props.favorite))
+const isEditing = computed(
+  () => !!props.pending || !!props.transaction || (props.favoriteMode && !!props.favorite)
+)
 const isIncome = computed(() => props.type === 'Income')
 
 const title = computed(() =>
@@ -214,8 +224,8 @@ const title = computed(() =>
 )
 
 // The parent may pass its own categories (e.g. for the filter); if not, they are loaded here.
-const allCategories = computed(() =>
-  props.categories?.length ? props.categories : ownCategories.value
+const allCategories = useProjectedCategories(
+  computed(() => (props.categories?.length ? props.categories : ownCategories.value))
 )
 const categoryOptions = computed(() => allCategories.value.filter(c => c.type === props.type))
 
@@ -223,7 +233,7 @@ const isValid = computed(() => {
   return (
     (!props.favoriteMode || validCatalogName(form.value.name, 60)) &&
     validAmount(form.value.amount) &&
-    !!form.value.date &&
+    (props.favoriteMode || !!form.value.date) &&
     categoryOptions.value.some(c => c.id === form.value.categoryId) &&
     activeAccounts.value.some(a => a.id === form.value.accountId)
   )
@@ -233,17 +243,22 @@ const reset = () => {
   editStamp = createEditStamp()
   clientId.value = crypto.randomUUID()
   const tx = props.transaction
-  const source = tx ?? props.favorite ?? props.draft
+  const pending = props.pending ? pendingMovement(props.pending) : null
+  const source = tx ?? props.favorite ?? props.draft ?? pending
   form.value = {
-    name: (props.favorite?.name ?? source?.comment ?? '').slice(0, 60),
+    name: (props.favorite?.name ?? (tx ?? props.draft)?.comment ?? '').slice(0, 60),
     accountId: source?.accountId ?? props.defaultAccountId ?? `main-${getUser()?.id}`,
     amount: source ? String(source.amount) : '',
-    description: source?.comment ?? tx?.description ?? '',
+    description:
+      pending?.description ??
+      (tx ?? props.favorite ?? props.draft)?.comment ??
+      tx?.description ??
+      '',
     tagIds: tx
       ? (tx.tags ?? []).map(tag => tag.id)
-      : ((props.favorite ?? props.draft)?.tagIds ?? []),
+      : ((props.favorite ?? props.draft ?? pending)?.tagIds ?? []),
     categoryId: source?.categoryId ?? null,
-    date: tx ? toDateInput(tx.date) : todayInput()
+    date: tx || pending ? toDateInput((tx ?? pending)!.date) : todayInput()
   }
   cleanForm.value = JSON.stringify(form.value)
   error.value = ''
@@ -273,13 +288,36 @@ const submit = async () => {
       ? `/favorites/${props.favorite.id}`
       : '/favorites'
     : props.occurrence
-      ? `/recurring/${props.occurrence.ruleId}/occurrences/${props.occurrence.date}`
-      : isEditing.value
-        ? `/transactions/${props.transaction!.id}`
-        : '/transactions'
+      ? `${rulePath({ id: props.occurrence.ruleId, clientId: props.occurrence.clientId })}/occurrences/${props.occurrence.date}`
+      : props.pending
+        ? props.pending.path
+        : isEditing.value
+          ? `/transactions/${props.transaction!.id}`
+          : '/transactions'
   const method = props.occurrence || isEditing.value ? 'PUT' : 'POST'
 
   try {
+    if (props.pending) {
+      const original = JSON.parse(props.pending.deferredMovementEdit ?? props.pending.body ?? '{}')
+      const { accountId, amount, categoryId, date, description, tagIds } = form.value
+      const body = JSON.stringify({
+        ...original,
+        accountId,
+        amount,
+        categoryId,
+        date: fromDateInput(date),
+        description: description.trim(),
+        comment: description.trim(),
+        tagIds
+      })
+      const invalid = mutationError(props.pending.path, props.pending.method, body)
+      if (invalid) throw new Error(invalid)
+      await revisePending(props.pending.id, body)
+      window.dispatchEvent(new Event(WORKING_DATA_DIRTY))
+      emit('saved', { isEditing: true, queued: true })
+      close()
+      return
+    }
     const stamp =
       isEditing.value && !props.occurrence
         ? editStamp(JSON.stringify({ ...form.value, type: props.type }))
@@ -301,10 +339,10 @@ const submit = async () => {
               }
             }
           : {}),
-        ...(props.occurrence ? { kind: 'EDIT' } : {}),
+        ...(props.occurrence ? { kind: 'EDIT', effectiveDay: todayInput() } : {}),
         comment: form.value.description.trim(),
         type: props.type,
-        date: fromDateInput(form.value.date)
+        date: props.favoriteMode ? undefined : fromDateInput(form.value.date)
       })
     })
 
@@ -346,5 +384,10 @@ const submit = async () => {
 .amount-date-row :deep(.v-field-label) {
   max-width: none;
   overflow: visible;
+}
+@media (max-width: 360px) {
+  .amount-date-row :deep(.v-field__outline__notch) {
+    max-width: calc(100% - 36px);
+  }
 }
 </style>

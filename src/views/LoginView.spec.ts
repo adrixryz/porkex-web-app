@@ -146,6 +146,7 @@ describe('registration configuration', () => {
     expect(mocks.authApi).toHaveBeenCalledWith('/register', {
       name: 'Me',
       email: 'me@example.com',
+      timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       password: 'secret123'
     })
   })

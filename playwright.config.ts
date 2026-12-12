@@ -5,11 +5,12 @@ export default defineConfig({
   testMatch: process.env.PORKEX_TEST_API_ORIGIN
     ? [
         'integration.spec.ts',
+        'recurringOffline.integration.ts',
         'fullBackup.integration.ts',
         'release110.integration.ts',
         'spanish.integration.ts'
       ]
-    : ['recovery.spec.ts', 'release.spec.ts'],
+    : ['activation.spec.ts', 'recovery.spec.ts', 'release.spec.ts'],
   fullyParallel: false,
   workers: 1,
   timeout: 35_000,

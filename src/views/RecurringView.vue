@@ -246,6 +246,7 @@
 </template>
 
 <script setup lang="ts">
+import { useProjectedRules } from '@/composables/useProjectedCatalog'
 import { t as translate } from '@/i18n'
 import { useAccountQuery } from '@/composables/useAccountQuery'
 import AppCardBody from '@/components/ui/AppCardBody.vue'
@@ -254,7 +255,7 @@ import AppPageSkeleton from '@/components/AppPageSkeleton.vue'
 
 import AppEntityHeader from '@/components/ui/AppEntityHeader.vue'
 
-import { mutationFeedback } from '@/utils/mutationFeedback'
+import { notifyMutation } from '@/utils/mutationFeedback'
 
 import { computed, ref, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -289,9 +290,9 @@ import { api, fetchJson, isQueuedResponse } from '@/utils/api'
 
 import { formatMoney, useCurrencySymbol } from '@/utils/currency'
 
-import { formatDateOnly, toDateInput } from '@/utils/date'
+import { formatDateOnly, toDateInput, todayInput } from '@/utils/date'
 
-import { scheduleLabel } from '@/utils/recurring'
+import { rulePath, scheduleLabel } from '@/utils/recurring'
 
 import type { RecurringRule, Transaction, TxType } from '@/types'
 import AppSegmentedControl from '@/components/ui/AppSegmentedControl.vue'
@@ -336,27 +337,23 @@ const visibleRules = computed(() =>
 const { showSnack } = useSnackbar()
 
 const {
-  data: rules,
-
+  data: confirmedRules,
+  savedAt,
   loading,
-
   hasLoaded,
-
   error: loadError,
-
   run: fetchRules
 } = useAsyncData<RecurringRule[]>(
   signal => fetchJson<RecurringRule[]>('/recurring', { signal }),
-
   [],
-
   {
     cacheKey: '/recurring'
   }
 )
 
-// A rule whose end date has passed is deactivated by the backend and its
+const rules = useProjectedRules(confirmedRules, savedAt)
 
+// A rule whose end date has passed is deactivated by the backend and its
 // nextDate points beyond the end: that is "ended", not "paused".
 
 const isEnded = (r: RecurringRule) =>
@@ -373,7 +370,7 @@ const nextRule = ref<RecurringRule | null>(null)
 
 const nextTransaction = ref<Transaction | null>(null)
 
-const nextTarget = ref<{ ruleId: number; date: string }>()
+const nextTarget = ref<{ ruleId: number; clientId?: string | null; date: string }>()
 
 const skipRule = ref<RecurringRule | null>(null)
 
@@ -382,7 +379,7 @@ const skipping = ref(false)
 function editNext(rule: RecurringRule) {
   nextRule.value = rule
 
-  nextTarget.value = { ruleId: rule.id, date: toDateInput(rule.nextDate) }
+  nextTarget.value = { ruleId: rule.id, clientId: rule.clientId, date: toDateInput(rule.nextDate) }
 
   const exception = rule.nextException
 
@@ -416,7 +413,7 @@ function editNext(rule: RecurringRule) {
 }
 
 function onNextSaved({ queued }: { queued: boolean }) {
-  showSnack(...mutationFeedback(queued, 'Next occurrence updated; the rule stays unchanged.'))
+  notifyMutation(queued, 'Next occurrence updated; the rule stays unchanged.')
 }
 
 async function skipNext() {
@@ -427,18 +424,16 @@ async function skipNext() {
   const rule = skipRule.value
 
   try {
-    const response = await api(`/recurring/${rule.id}/occurrences/${toDateInput(rule.nextDate)}`, {
+    const response = await api(`${rulePath(rule)}/occurrences/${toDateInput(rule.nextDate)}`, {
       method: 'PUT',
 
-      body: JSON.stringify({ kind: 'SKIP' })
+      body: JSON.stringify({ kind: 'SKIP', effectiveDay: todayInput() })
     })
 
     if (!response.ok)
       throw new Error((await response.json()).error || 'Could not skip this occurrence.')
 
-    showSnack(
-      ...mutationFeedback(isQueuedResponse(response), `Skipped ${formatDateOnly(rule.nextDate)}.`)
-    )
+    notifyMutation(isQueuedResponse(response), `Skipped ${formatDateOnly(rule.nextDate)}.`)
 
     skipRule.value = null
   } catch (error) {
@@ -459,7 +454,7 @@ const openDialog = (rule?: RecurringRule) => {
 }
 
 const onSaved = async ({ isEditing, queued }: { isEditing: boolean; queued: boolean }) => {
-  showSnack(...mutationFeedback(queued, isEditing ? 'Rule updated!' : 'Rule created!'))
+  notifyMutation(queued, isEditing ? 'Rule updated!' : 'Rule created!')
 }
 
 // Pause/resume sends the rule back as the form would. The API recomputes the
@@ -486,10 +481,13 @@ const toggleActive = async () => {
   toggling.value = true
 
   try {
-    const res = await api(`/recurring/${rule.id}`, {
+    const res = await api(rulePath(rule), {
       method: 'PUT',
 
       body: JSON.stringify({
+        effectiveDay: todayInput(),
+        accountId: rule.accountId,
+        tagIds: rule.tags?.map(tag => tag.id),
         type: rule.type,
 
         amount: rule.amount,
@@ -511,9 +509,7 @@ const toggleActive = async () => {
     })
 
     if (res.ok) {
-      showSnack(
-        ...mutationFeedback(isQueuedResponse(res), rule.active ? 'Rule paused!' : 'Rule resumed!')
-      )
+      notifyMutation(isQueuedResponse(res), rule.active ? 'Rule paused!' : 'Rule resumed!')
 
       toggleDialog.value = false
     } else {
@@ -548,10 +544,13 @@ const doDelete = async () => {
   deleting.value = true
 
   try {
-    const res = await api(`/recurring/${deletingRule.value.id}`, { method: 'DELETE' })
+    const res = await api(rulePath(deletingRule.value), {
+      method: 'DELETE',
+      body: JSON.stringify({ effectiveDay: todayInput() })
+    })
 
     if (res.ok) {
-      showSnack(...mutationFeedback(isQueuedResponse(res), 'Rule deleted!'))
+      notifyMutation(isQueuedResponse(res), 'Rule deleted!')
 
       deleteDialog.value = false
     } else {

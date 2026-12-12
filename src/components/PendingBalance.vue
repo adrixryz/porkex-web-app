@@ -1,8 +1,16 @@
 <template>
-  <div v-if="account.pendingBalanceUnknown" class="text-caption text-warning" role="status">
+  <div
+    v-if="account.pendingBalanceUnknown"
+    class="text-caption text-light-blue-lighten-2"
+    role="status"
+  >
     {{ translate('Pending balance requires confirmation.') }}
   </div>
-  <div v-else-if="account.pendingBalanceDelta" class="text-caption text-warning" role="status">
+  <div
+    v-else-if="account.pendingBalanceDelta"
+    class="text-caption text-light-blue-lighten-2"
+    role="status"
+  >
     {{ account.pendingBalanceDelta > 0 ? '+' : '-' }}{{ cs
     }}{{ formatMoney(Math.abs(account.pendingBalanceDelta)) }} {{ translate('pending')
     }}<template v-if="showExpected">

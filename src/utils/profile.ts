@@ -1,6 +1,7 @@
 import type { Profile, User } from '@/types'
 import { activeProfileChanges, fetchJson, getSessionIdentity, getUser, setUser } from './api'
 import { ownedPending } from './outbox'
+import { cacheRevision, writeCache } from './cache'
 import { getCurrencyCode, setCurrencyByCode } from './currency'
 import { getLanguage, setLanguage } from '@/i18n'
 import {
@@ -14,6 +15,7 @@ import {
 
 let loading: { identity: string; promise: Promise<Profile> } | undefined
 const fields = [
+  'timeZone',
   'name',
   'email',
   'currency',
@@ -44,26 +46,13 @@ export function protectProfileChanges<T extends User>(profile: T): T {
 export function refreshAccountProfile(): Promise<Profile> {
   const identity = getSessionIdentity()
   if (loading?.identity === identity) return loading.promise
+  const revision = cacheRevision()
   const promise = (async () => {
     const profile = await fetchJson<Profile>('/profile')
     if (identity !== getSessionIdentity() || profile.id !== getUser()?.id)
       throw new Error('Session changed. Please try again.')
-    const effective = protectProfileChanges(profile)
-    if (effective.currency && effective.currency !== getCurrencyCode())
-      setCurrencyByCode(effective.currency)
-    if (effective.defaultPeriod && effective.defaultPeriod !== getDefaultPeriod())
-      setDefaultPeriod(effective.defaultPeriod)
-    if (effective.firstDayOfWeek && effective.firstDayOfWeek !== getFirstDayOfWeek())
-      setFirstDayOfWeek(effective.firstDayOfWeek)
-    if (effective.decimalSeparator && effective.decimalSeparator !== getDecimalSeparator())
-      setDecimalSeparator(effective.decimalSeparator)
-    if (effective.language && effective.language !== getLanguage()) setLanguage(effective.language)
-    const current = getUser()!
-    const next: User = { ...current }
-    for (const field of fields)
-      if (effective[field] !== undefined) Object.assign(next, { [field]: effective[field] })
-    if (fields.some(field => next[field] !== current[field])) setUser(next)
-    return effective
+    if (cacheRevision() === revision) writeCache('/profile', profile)
+    return applyProfile(profile)
   })()
   loading = { identity, promise }
   void promise
@@ -72,4 +61,23 @@ export function refreshAccountProfile(): Promise<Profile> {
     })
     .catch(() => {})
   return promise
+}
+
+export function applyProfile(profile: Profile) {
+  const effective = protectProfileChanges(profile)
+  if (effective.currency && effective.currency !== getCurrencyCode())
+    setCurrencyByCode(effective.currency)
+  if (effective.defaultPeriod && effective.defaultPeriod !== getDefaultPeriod())
+    setDefaultPeriod(effective.defaultPeriod)
+  if (effective.firstDayOfWeek && effective.firstDayOfWeek !== getFirstDayOfWeek())
+    setFirstDayOfWeek(effective.firstDayOfWeek)
+  if (effective.decimalSeparator && effective.decimalSeparator !== getDecimalSeparator())
+    setDecimalSeparator(effective.decimalSeparator)
+  if (effective.language && effective.language !== getLanguage()) setLanguage(effective.language)
+  const current = getUser()!
+  const next: User = { ...current }
+  for (const field of fields)
+    if (effective[field] !== undefined) Object.assign(next, { [field]: effective[field] })
+  if (fields.some(field => next[field] !== current[field])) setUser(next)
+  return effective
 }

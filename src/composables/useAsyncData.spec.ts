@@ -1,11 +1,12 @@
 import { requestRevalidation } from '@/utils/revalidation'
+import { offlineReady, resetOfflineStatus } from '@/utils/offlineStatus'
 import { setToken } from '@/utils/api'
 import { describe, expect, it, beforeEach, afterEach, vi } from 'vite-plus/test'
-import { mount, enableAutoUnmount } from '@vue/test-utils'
+import { mount, enableAutoUnmount, flushPromises } from '@vue/test-utils'
 import { defineComponent, h, nextTick } from 'vue'
 import { useAsyncData } from './useAsyncData'
 import { writeCache } from '@/utils/cache'
-import { hasStaleData, resetConnection } from '@/utils/connection'
+import { hasStaleData, isServerUnavailable, resetConnection } from '@/utils/connection'
 
 enableAutoUnmount(afterEach)
 
@@ -80,6 +81,7 @@ describe('with a cacheKey', () => {
 
       vi.advanceTimersByTime(1_000)
       expect(hasStaleData.value).toBe(true)
+      expect(isServerUnavailable.value).toBe(false)
     } finally {
       vi.useRealTimers()
     }
@@ -171,6 +173,42 @@ describe('with a cacheKey', () => {
 
     const stored = JSON.parse(localStorage.getItem('porkex_cache')!)
     expect(Object.keys(stored).sort()).toEqual(['/a', '/b'])
+  })
+
+  it('shows the current local filter without a network request and revalidates on recovery', async () => {
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
+    try {
+      const first = deferred<{ data: string; savedAt: number }>()
+      const fetcher = vi.fn(async () => 'fresh')
+      let selected = '/first'
+      const { api } = mountUser(fetcher, '', {
+        cacheKey: () => selected,
+        localData: (key: string) =>
+          key === '/first'
+            ? first.promise
+            : Promise.resolve({ data: 'second', savedAt: Date.now() })
+      })
+
+      selected = '/second'
+      await api.run()
+      first.resolve({ data: 'first', savedAt: Date.now() })
+      await flushPromises()
+
+      expect(api.data.value).toBe('second')
+      expect(api.loading.value).toBe(false)
+      expect(api.isStale.value).toBe(true)
+      expect(fetcher).not.toHaveBeenCalled()
+
+      online.mockReturnValue(true)
+      requestRevalidation()
+      await flushPromises()
+
+      expect(fetcher).toHaveBeenCalledOnce()
+      expect(api.data.value).toBe('fresh')
+      expect(api.isStale.value).toBe(false)
+    } finally {
+      online.mockRestore()
+    }
   })
 })
 
@@ -397,5 +435,25 @@ it('retries transient failures but does not schedule permanent validation failur
     expect(failed).toHaveBeenCalledOnce()
   } finally {
     window.removeEventListener('porkex-read-failed', failed)
+  }
+})
+
+it('uses a ready working copy for filters without waiting for an API call', async () => {
+  offlineReady.value = true
+  try {
+    const fetcher = vi.fn(async () => 'remote')
+    const { api } = mountUser(fetcher, 'empty', {
+      cacheKey: '/transactions?search=offline',
+      localData: async () => ({ data: 'local', savedAt: 100 })
+    })
+    await flushPromises()
+    expect(api.data.value).toBe('local')
+    expect(api.loading.value).toBe(false)
+    expect(fetcher).not.toHaveBeenCalled()
+    requestRevalidation()
+    await flushPromises()
+    expect(api.data.value).toBe('remote')
+  } finally {
+    resetOfflineStatus()
   }
 })

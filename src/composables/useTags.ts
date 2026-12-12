@@ -2,9 +2,11 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import type { Tag } from '@/types'
 import { fetchJson, getSessionIdentity, getUser, USER_CHANGE_EVENT } from '@/utils/api'
 import { ownedPending, outboxRevision } from '@/utils/outbox'
-import { readCache, writeCache } from '@/utils/cache'
+import { readCache, readFallbackCache, writeCache } from '@/utils/cache'
 import { DATA_REVALIDATE_EVENT } from '@/utils/revalidation'
+import { isRecentlySynchronized, offlineReady, WORKING_DATA_UPDATED } from '@/utils/offlineStatus'
 
+const savedTags = () => readCache<Tag[]>('/tags') ?? readFallbackCache<Tag[]>('/tags')
 const catalog = ref<Tag[]>([])
 const error = ref('')
 let owner: number | undefined
@@ -18,7 +20,7 @@ function session() {
     catalog.value = []
     loading = undefined
   }
-  if (!catalog.value.length && owner) catalog.value = readCache<Tag[]>('/tags')?.data ?? []
+  if (!catalog.value.length && owner) catalog.value = savedTags()?.data ?? []
 }
 export const tags = computed(() => {
   void outboxRevision.value
@@ -56,6 +58,17 @@ export const tags = computed(() => {
 export function refreshTags(force = false): Promise<void> {
   session()
   if (!owner) return Promise.resolve()
+  const saved = savedTags()
+  if (
+    saved &&
+    (navigator.onLine === false ||
+      (!force && offlineReady.value) ||
+      isRecentlySynchronized(saved.savedAt))
+  ) {
+    catalog.value = saved.data
+    error.value = ''
+    return Promise.resolve()
+  }
   if (loading) {
     if (force) refreshAfter = true
     return loading
@@ -69,7 +82,7 @@ export function refreshTags(force = false): Promise<void> {
       writeCache('/tags', result)
       error.value = ''
     } catch (e) {
-      if (identity === getSessionIdentity()) error.value = (e as Error).message
+      if (identity === getSessionIdentity() && !saved) error.value = (e as Error).message
     } finally {
       if (identity === getSessionIdentity()) {
         loading = undefined
@@ -86,6 +99,14 @@ const revalidate = () => {
   if (consumers) void refreshTags(true)
 }
 window.addEventListener(DATA_REVALIDATE_EVENT, revalidate)
+window.addEventListener(WORKING_DATA_UPDATED, () => {
+  session()
+  const saved = owner ? readCache<Tag[]>('/tags') : null
+  if (saved) {
+    catalog.value = saved.data
+    error.value = ''
+  }
+})
 window.addEventListener(USER_CHANGE_EVENT, () => {
   session()
   revalidate()

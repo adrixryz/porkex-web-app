@@ -91,10 +91,10 @@ import AppPageHeader from '@/components/ui/AppPageHeader.vue'
     gap: 16px;
   }
   .dashboard-account {
-    flex-direction: row;
-    flex-wrap: wrap;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
-    gap: 12px;
+    gap: 8px;
   }
   .dashboard-period {
     max-width: none;

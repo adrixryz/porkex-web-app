@@ -32,8 +32,9 @@
         <template #append
           ><v-badge
             :content="localPendingCount"
-            :model-value="localPendingCount > 0"
-            color="warning"
+            :model-value="localPendingCount > 0 || needsAttention"
+            :dot="!localPendingCount"
+            :color="needsAttention ? 'error' : 'warning'"
             class="mr-4"
             ><AppIconButton
               :icon="mdiSync"
@@ -81,91 +82,6 @@
 
       <!-- MAIN CONTENT -->
       <v-main class="bg-background">
-        <!-- Two independent notices: the reads on screen may be a cached copy,
-             and there may be writes still waiting to reach the server. -->
-        <v-alert
-          v-if="showStaleNotice"
-          type="warning"
-          variant="tonal"
-          density="compact"
-          class="ma-3 mb-0"
-          closable
-        >
-          <template v-if="isOffline">
-            {{ translate(isOfflineHint) }}
-          </template>
-          <template v-else-if="staleSavedAt">
-            {{ wakingHint }}
-          </template>
-          <template v-else>{{
-            translate('Some data is unavailable. Check the error below or reconnect to try again.')
-          }}</template>
-        </v-alert>
-
-        <v-alert
-          v-if="pendingCount > 0"
-          type="info"
-          variant="tonal"
-          density="compact"
-          class="ma-3"
-          closable
-        >
-          {{ pendingHint(pendingCount) }}
-        </v-alert>
-
-        <v-alert
-          v-if="recurringState !== 'ready'"
-          type="warning"
-          variant="tonal"
-          density="compact"
-          class="ma-3"
-        >
-          {{
-            recurringState === 'blocked'
-              ? translate(
-                  'A recurring expense is waiting for sufficient funds. Add funds or skip its next occurrence.'
-                )
-              : recurringState === 'pending'
-                ? translate('Recurring transactions are still updating. Totals may be incomplete.')
-                : translate(
-                    'Recurring transactions could not be updated. Totals may be incomplete; we will retry.'
-                  )
-          }}
-        </v-alert>
-
-        <v-alert
-          v-if="lastFlushError"
-          type="warning"
-          variant="tonal"
-          density="compact"
-          class="ma-3"
-          closable
-          @click:close="lastFlushError = ''"
-        >
-          {{ translate(lastFlushError) }}
-          <div v-if="firstBlockedMutation" class="d-flex ga-2 mt-2">
-            <AppButton size="small" variant="outlined" @click="retryBlocked">{{
-              translate('Retry')
-            }}</AppButton>
-            <AppButton size="small" variant="text" @click="discardDialog = true">
-              {{ translate('Discard change') }}
-            </AppButton>
-          </div>
-        </v-alert>
-
-        <AppConfirmDialog
-          v-model="discardDialog"
-          :title="translate('Discard pending change?')"
-          :confirm-label="translate('Discard')"
-          @confirm="discardBlocked"
-        >
-          {{
-            translate(
-              "This change has not been confirmed by the server. Discarding removes it from this device's queue."
-            )
-          }}
-        </AppConfirmDialog>
-
         <router-view v-slot="{ Component }">
           <!-- No mode="out-in": it makes Vue wait for the leaving view to finish
                before mounting the incoming one, which added the full transition
@@ -189,21 +105,11 @@ import SyncCenter from '@/components/SyncCenter.vue'
 import AppIconButton from '@/components/ui/AppIconButton.vue'
 import { localPendingCount, syncCenterOpen } from '@/composables/useSyncCenter'
 import UndoNotice from '@/components/UndoNotice.vue'
-import AppButton from '@/components/ui/AppButton.vue'
-import AppConfirmDialog from '@/components/ui/AppConfirmDialog.vue'
 import AppSnackbar from '@/components/ui/AppSnackbar.vue'
 import { useRoute } from 'vue-router'
 import { useDisplay } from 'vuetify'
-import { getUser, syncPendingWrites, USER_CHANGE_EVENT, recurringState } from '@/utils/api'
-import { useConnection } from '@/utils/connection'
-import { formatAge } from '@/utils/cache'
-import {
-  pendingCount,
-  lastFlushError,
-  firstBlockedMutation,
-  retryFirstBlocked,
-  discardFirstBlocked
-} from '@/utils/outbox'
+import { firstBlockedMutation, lastFlushError } from '@/utils/outbox'
+import { getUser, USER_CHANGE_EVENT, recurringState } from '@/utils/api'
 import { startRecovery } from '@/utils/recovery'
 import type { User } from '@/types'
 import {
@@ -219,70 +125,17 @@ import {
   mdiViewDashboardOutline
 } from '@mdi/js'
 
+const needsAttention = computed(
+  () =>
+    !!firstBlockedMutation.value ||
+    recurringState.value === 'blocked' ||
+    (!localPendingCount.value && !!lastFlushError.value)
+)
 const route = useRoute()
 const { mobile } = useDisplay()
 const drawer = ref(!mobile.value)
 const rail = ref(true)
-const discardDialog = ref(false)
 let stopRecovery: (() => void) | undefined
-const retryBlocked = async () => {
-  try {
-    await retryFirstBlocked()
-    await syncPendingWrites()
-  } catch (error) {
-    lastFlushError.value = (error as Error).message
-  }
-}
-const discardBlocked = async () => {
-  try {
-    await discardFirstBlocked()
-    discardDialog.value = false
-    await syncPendingWrites()
-  } catch (error) {
-    lastFlushError.value = (error as Error).message
-  }
-}
-
-const { hasStaleData, staleSavedAt, isOffline } = useConnection()
-const showAgedStale = ref(false)
-let staleAgeTimer: ReturnType<typeof setTimeout> | undefined
-watch(
-  [hasStaleData, staleSavedAt, isOffline],
-  ([stale, savedAt, offline]) => {
-    clearTimeout(staleAgeTimer)
-    showAgedStale.value = false
-    if (!stale || offline || savedAt === null) return
-    const remaining = savedAt + 3 * 60_000 + 1 - Date.now()
-    if (remaining <= 0) showAgedStale.value = true
-    else
-      staleAgeTimer = setTimeout(() => {
-        showAgedStale.value = true
-      }, remaining)
-  },
-  { immediate: true }
-)
-const showStaleNotice = computed(
-  () =>
-    hasStaleData.value && (isOffline.value || staleSavedAt.value === null || showAgedStale.value)
-)
-
-// The two cases need different wording: one is the device, the other is a
-// server that is simply asleep and about to answer on its own.
-const isOfflineHint = 'No connection. Showing the last saved copy.'
-const wakingHint = computed(() => {
-  const when = staleSavedAt.value ? formatAge(staleSavedAt.value) : translate('a moment ago')
-  return translate('Showing data from {0} while the connection or server recovers.', { 0: when })
-})
-
-const pendingHint = (n: number) =>
-  firstBlockedMutation.value
-    ? translate('{0} pending change{1}. Resolve the rejected change below to continue syncing.', {
-        0: n,
-        1: n === 1 ? '' : 's'
-      })
-    : n === 1
-      ? translate('1 change waiting to sync. It will be sent automatically.')
-      : translate('{0} changes waiting to sync. They will be sent automatically.', { 0: n })
 
 const handleNavIconClick = () => {
   if (mobile.value) {
@@ -319,7 +172,6 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  clearTimeout(staleAgeTimer)
   window.removeEventListener(USER_CHANGE_EVENT, onUserChange)
   window.removeEventListener('storage', onUserChange)
   stopRecovery?.()

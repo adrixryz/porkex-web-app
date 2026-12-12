@@ -1,19 +1,72 @@
-import { computed } from 'vue'
+import { localRecurrences } from './useProjectedCatalog'
+import { canProjectCreate, pendingMovement } from './usePendingActivity'
+import { computed, ref } from 'vue'
 import { useAsyncData } from './useAsyncData'
 import { fetchJson, getUser, getSessionIdentity } from '@/utils/api'
 import { outboxRevision, pendingForDisplay } from '@/utils/outbox'
 import { scheduledDeletionMutations } from '@/utils/undoDelete'
 import type { Account } from '@/types'
+import { cacheRevision, writeCache } from '@/utils/cache'
+
+const accountOrderRevision = ref(0)
+
+function accountOrderKey(goals: boolean) {
+  const id = getUser()?.id
+  if (id === undefined) return null
+  return (goals ? 'porkex_goal_order_' : 'porkex_account_order_') + id
+}
+
+export function saveAccountOrder(ids: string[], options: { goals?: boolean } = {}) {
+  const key = accountOrderKey(options.goals === true)
+  if (!key) throw new Error('Sign in to save your account order.')
+  localStorage.setItem(key, JSON.stringify(ids))
+  accountOrderRevision.value++
+}
+
+function orderPositions(goals: boolean) {
+  const key = accountOrderKey(goals)
+  try {
+    const saved: unknown = key ? JSON.parse(localStorage.getItem(key) ?? '[]') : []
+    const ids = Array.isArray(saved)
+      ? saved.filter((id): id is string => typeof id === 'string')
+      : []
+    return new Map(ids.map((id, index) => [id, index]))
+  } catch {
+    return new Map<string, number>()
+  }
+}
+
+function sortAccounts<T extends Account>(rows: T[]): T[] {
+  void accountOrderRevision.value
+  const accounts = orderPositions(false)
+  const goals = orderPositions(true)
+  return rows.sort((a, b) => {
+    if (a.isMain !== b.isMain) return a.isMain ? -1 : 1
+    if (a.isGoal !== b.isGoal) return Number(a.isGoal) - Number(b.isGoal)
+    const order = a.isGoal ? goals : accounts
+    return (
+      (order.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (order.get(b.id) ?? Number.MAX_SAFE_INTEGER)
+    )
+  })
+}
 
 const inFlight = new Map<string, Promise<Account[]>>()
 export function fetchAccountCatalog(): Promise<Account[]> {
   const identity = getSessionIdentity()
-  const current = inFlight.get(identity)
+  const revision = cacheRevision()
+  const key = JSON.stringify([identity, revision])
+  const current = inFlight.get(key)
   if (current) return current
-  const request = fetchJson<Account[]>('/accounts?includeGoals=true').finally(() => {
-    if (inFlight.get(identity) === request) inFlight.delete(identity)
-  })
-  inFlight.set(identity, request)
+  const request = fetchJson<Account[]>('/accounts?includeGoals=true')
+    .then(rows => {
+      if (getSessionIdentity() === identity && revision === cacheRevision())
+        writeCache('/accounts?includeGoals=true', rows)
+      return rows
+    })
+    .finally(() => {
+      if (inFlight.get(key) === request) inFlight.delete(key)
+    })
+  inFlight.set(key, request)
   return request
 }
 
@@ -43,6 +96,7 @@ export function useAccounts(options: { includeGoals?: boolean } = {}) {
       )
     ]
     const unknown = new Set<string>()
+    const projectedCreates = new Set<string>()
     const movements = new Map<string, Record<string, unknown>>()
     const transfers = new Map<string, Record<string, unknown>>()
     const mainId = query.data.value.find(row => row.isMain)?.id ?? `main-${userId}`
@@ -74,6 +128,9 @@ export function useAccounts(options: { includeGoals?: boolean } = {}) {
       add(String(value.destinationId), direction * cents)
     }
     for (const operation of pending) {
+      if ('status' in operation && operation.status === 'blocked') continue
+      const predatesSave = 'createdAt' in operation && query.savedAt.value < operation.createdAt
+
       let body: Record<string, unknown>
       try {
         body = JSON.parse(operation.body || '{}')
@@ -81,13 +138,21 @@ export function useAccounts(options: { includeGoals?: boolean } = {}) {
       } catch {
         continue
       }
+      const stable =
+        operation.method === 'POST'
+          ? (body.id ?? body.clientId)
+          : operation.method === 'DELETE'
+            ? operation.id
+            : body.mutationId
+      const uncertain = operation.outcome === 'unknown' && !(predatesSave && stable)
       if (/^\/(accounts|goals)(?:\/[^/]+)?$/.test(operation.path)) {
         const isGoal = operation.path.startsWith('/goals')
         if (isGoal && !options.includeGoals) continue
         const id = String(
           operation.method === 'POST' ? (body.id ?? body.clientId) : operation.path.split('/')[2]
         )
-        if (operation.outcome === 'unknown') unknown.add(id)
+        if (operation.method === 'POST' && confirmedAccounts.has(id)) continue
+        if (uncertain) unknown.add(id)
         if (operation.method === 'DELETE') {
           rows.delete(id)
           continue
@@ -150,6 +215,15 @@ export function useAccounts(options: { includeGoals?: boolean } = {}) {
         }
         continue
       }
+      if (movement && operation.method === 'POST' && 'attempts' in operation) {
+        const row = pendingMovement(operation)
+        if (row?.clientId && canProjectCreate(operation, query.savedAt.value)) {
+          if (projectedCreates.has(row.clientId)) continue
+          projectedCreates.add(row.clientId)
+          movementEffect(row, 1)
+          continue
+        }
+      }
       const key = operation.path
       const known = movement ? movements : transfers
       const original =
@@ -166,7 +240,7 @@ export function useAccounts(options: { includeGoals?: boolean } = {}) {
         markUnknown([])
         continue
       }
-      if (operation.outcome === 'unknown') {
+      if (uncertain) {
         markUnknown(affected.filter(Boolean).map(String))
         continue
       }
@@ -177,20 +251,24 @@ export function useAccounts(options: { includeGoals?: boolean } = {}) {
         known.set(key, body)
       } else known.delete(key)
     }
-    return [...rows.values()].map(row => {
-      const confirmed = confirmedAccounts.get(row.id)?.balance ?? 0
-      const pendingDelta = Math.round(row.balance * 100) - Math.round(confirmed * 100)
-      const pendingBalanceUnknown = unknown.has(row.id)
-      return {
-        ...row,
-        balance: confirmed,
-        pendingBalanceDelta: pendingDelta / 100,
-        pendingBalanceUnknown,
-        projectedBalance: pendingBalanceUnknown
-          ? undefined
-          : (Math.round(confirmed * 100) + pendingDelta) / 100
-      }
-    })
+    for (const tx of localRecurrences.value)
+      add(tx.accountId ?? mainId, Math.round(tx.amount * 100) * (tx.type === 'Income' ? 1 : -1))
+    return sortAccounts(
+      [...rows.values()].map(row => {
+        const confirmed = confirmedAccounts.get(row.id)?.balance ?? 0
+        const pendingDelta = Math.round(row.balance * 100) - Math.round(confirmed * 100)
+        const pendingBalanceUnknown = unknown.has(row.id)
+        return {
+          ...row,
+          balance: confirmed,
+          pendingBalanceDelta: pendingDelta / 100,
+          pendingBalanceUnknown,
+          projectedBalance: pendingBalanceUnknown
+            ? undefined
+            : (Math.round(confirmed * 100) + pendingDelta) / 100
+        }
+      })
+    )
   })
   return {
     ...query,

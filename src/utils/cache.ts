@@ -1,3 +1,4 @@
+import { ref } from 'vue'
 // Read cache.
 //
 // A hosted API can be asleep for a minute before it answers, and a phone loses
@@ -47,27 +48,67 @@ export interface CacheEntry<T = unknown> {
 }
 
 type CacheMap = Record<string, CacheEntry>
+const parsedStores = new Map<string, { raw: string | null; entries: CacheMap }>()
+const serializedEntries = new WeakMap<CacheEntry, string>()
+export const recurringCacheVersion = ref(0)
+let revision = 0
+
+export const cacheRevision = () => revision
 
 function readAll(key = KEY): CacheMap {
   try {
     const raw = localStorage.getItem(key)
-    if (!raw) return {}
-    const parsed = JSON.parse(raw, transactionTypeReviver)
-    return parsed && typeof parsed === 'object' ? (parsed as CacheMap) : {}
+    const previous = parsedStores.get(key)
+    if (previous?.raw === raw) return previous.entries
+    const parsed = raw ? JSON.parse(raw, transactionTypeReviver) : null
+    const entries = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+    parsedStores.set(key, { raw, entries })
+    return entries
   } catch {
+    parsedStores.delete(key)
     return {}
   }
 }
 
+function serializeEntry(entry: CacheEntry): string {
+  const previous = serializedEntries.get(entry)
+  if (previous !== undefined) return previous
+  const serialized = JSON.stringify(entry)
+  serializedEntries.set(entry, serialized)
+  return serialized
+}
+
 function writeAll(map: CacheMap, key = KEY): boolean {
   try {
-    localStorage.setItem(key, JSON.stringify(map))
+    const previous = readAll(key)
+    const entries = Object.entries(map)
+    if (
+      parsedStores.has(key) &&
+      Object.keys(previous).length === entries.length &&
+      entries.every(([url, entry]) => previous[url] === entry)
+    ) {
+      return true
+    }
+    const raw =
+      '{' +
+      entries.map(([url, entry]) => `${JSON.stringify(url)}:${serializeEntry(entry)}`).join(',') +
+      '}'
+    localStorage.setItem(key, raw)
+    parsedStores.set(key, { raw, entries: map })
     return true
   } catch {
     // Quota exceeded or storage disabled: the cache is an optimisation, so
     // failing to store it must never break the app.
     return false
   }
+}
+
+function copyEntry<T>(entry: CacheEntry): CacheEntry<T> {
+  return (
+    typeof structuredClone === 'function'
+      ? structuredClone(entry)
+      : JSON.parse(serializeEntry(entry))
+  ) as CacheEntry<T>
 }
 
 // Keep fresh and fallback responses within one shared bound. An invalidated
@@ -101,7 +142,13 @@ function normalizeStores(primary: CacheMap, fallback: CacheMap): [CacheMap, Cach
     // Transactions is the main offline workflow: reserve room for its latest
     // successful filtered response even when other views have large snapshots.
     if (path === '/transactions' && isLatestCore) return 4
-    if (PINNED.has(item.url)) return 3
+    if (
+      PINNED.has(item.url) ||
+      /^\/budgets\?weekStart=[A-Z]+$/.test(item.url) ||
+      path === '/recurring' ||
+      path === '/profile'
+    )
+      return 3
     if (isLatestCore) return 2
     if (CORE_ROUTES.has(path)) return 1
     return 0
@@ -111,7 +158,7 @@ function normalizeStores(primary: CacheMap, fallback: CacheMap): [CacheMap, Cach
   let totalChars = 2
   for (const item of valid) {
     if (kept.length >= MAX_ENTRIES) break
-    const chars = item.url.length + JSON.stringify(item.entry).length + 4
+    const chars = JSON.stringify(item.url).length + serializeEntry(item.entry).length + 2
     if (totalChars + chars > MAX_TOTAL_CHARS) continue
     kept.push(item)
     totalChars += chars
@@ -129,14 +176,14 @@ export function readCache<T>(url: string): CacheEntry<T> | null {
   // Validated on read as well as on write: localStorage is shared with whatever
   // else this origin has stored, and a malformed entry must not reach a view.
   if (!entry || typeof entry.savedAt !== 'number' || entry.data === undefined) return null
-  return entry as CacheEntry<T>
+  return copyEntry<T>(entry)
 }
 
 /** Last successful response retained when a write invalidates the live cache. */
 export function readFallbackCache<T>(url: string): CacheEntry<T> | null {
   const entry = readAll(FALLBACK_KEY)[url]
   if (!entry || typeof entry.savedAt !== 'number' || entry.data === undefined) return null
-  return entry as CacheEntry<T>
+  return copyEntry<T>(entry)
 }
 
 export function writeCache<T>(url: string, data: T) {
@@ -146,14 +193,18 @@ export function writeCache<T>(url: string, data: T) {
   } catch {
     return
   }
-  if (serialized.length > MAX_BYTES) return
+  if (!serialized || serialized.length > MAX_BYTES) return
 
-  const primary = readAll()
-  const fallback = readAll(FALLBACK_KEY)
-  primary[url] = { data, savedAt: Date.now() }
+  const primary = { ...readAll() }
+  const fallback = { ...readAll(FALLBACK_KEY) }
+  const entry = { data: JSON.parse(serialized, transactionTypeReviver), savedAt: Date.now() }
+  primary[url] = entry
   delete fallback[url]
   const [nextPrimary, nextFallback] = normalizeStores(primary, fallback)
-  if (writeAll(nextPrimary)) writeAll(nextFallback, FALLBACK_KEY)
+  if (writeAll(nextPrimary)) {
+    writeAll(nextFallback, FALLBACK_KEY)
+    if (url === '/recurring' || url === '/accounts') recurringCacheVersion.value++
+  }
 }
 
 /**
@@ -162,8 +213,9 @@ export function writeCache<T>(url: string, data: T) {
  */
 export function invalidateCache(...fragments: string[]) {
   if (!fragments.length) return
-  const map = readAll()
-  const fallback = readAll(FALLBACK_KEY)
+  revision++
+  const map = { ...readAll() }
+  const fallback = { ...readAll(FALLBACK_KEY) }
   let changed = false
   for (const url of Object.keys(map)) {
     if (!PINNED.has(url) && fragments.some(f => url.includes(f))) {
@@ -180,6 +232,8 @@ export function invalidateCache(...fragments: string[]) {
 }
 
 export function clearCache() {
+  revision++
+  parsedStores.clear()
   try {
     localStorage.removeItem(KEY)
     localStorage.removeItem(FALLBACK_KEY)

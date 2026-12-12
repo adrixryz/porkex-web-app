@@ -86,10 +86,10 @@ export function mutationError(path: string, method: string, body: string | null)
   }
   const favorite = /^\/favorites(?:\/[^/]+)?$/.test(path)
   const movement = /^\/transactions(?:\/\d+)?$/.test(path)
-  const occurrence = /^\/recurring\/\d+\/occurrences\//.test(path)
-  const rule = /^\/recurring(?:\/\d+)?$/.test(path)
+  const occurrence = /^\/recurring\/(?:\d+|client\/[A-Za-z0-9_-]+)\/occurrences\//.test(path)
+  const rule = /^\/recurring(?:\/(?:\d+|client\/[A-Za-z0-9_-]+))?$/.test(path)
   const budget = /^\/budgets(?:\/\d+)?$/.test(path)
-  const category = /^\/categories(?:\/\d+)?$/.test(path)
+  const category = /^\/categories(?:\/-?\d+)?$/.test(path)
   if (!favorite && !movement && !occurrence && !rule && !budget && !category) return null
   let data: Record<string, unknown>
   try {
@@ -119,8 +119,9 @@ export function mutationError(path: string, method: string, body: string | null)
     !category &&
     !(budget && method === 'PUT') &&
     (!['number', 'string'].includes(typeof data.categoryId) ||
-      !Number.isInteger(Number(data.categoryId)) ||
-      Number(data.categoryId) <= 0)
+      // Only the owner-scoped queue can verify a temporary negative category reference.
+      !Number.isSafeInteger(Number(data.categoryId)) ||
+      Number(data.categoryId) === 0)
   )
     return 'Choose a valid category.'
   const comment = data.comment ?? data.description
@@ -165,8 +166,8 @@ export function mutationError(path: string, method: string, body: string | null)
     )
       return 'End date must be valid and on or after the start date.'
   }
-  if (budget && !['WEEK', 'MONTH', 'YEAR'].includes(String(data.period)))
-    return 'Choose a weekly, monthly or yearly budget.'
+  if (budget && !['DAY', 'WEEK', 'MONTH', 'YEAR'].includes(String(data.period)))
+    return 'Choose a daily, weekly, monthly or yearly budget.'
   if (category) {
     if (!validCatalogName(data.name, 60))
       return `Category name must contain 1–60 characters. ${catalogNameHint}`

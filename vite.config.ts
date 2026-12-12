@@ -256,6 +256,9 @@ export default defineConfig({
     // outbox, and a second, invisible cache layer would fight with them.
     VitePWA({
       registerType: 'prompt',
+      strategies: 'injectManifest',
+      srcDir: 'src',
+      filename: 'sw.ts',
       injectRegister: false,
       manifest: {
         name: 'Porkex',
@@ -277,12 +280,7 @@ export default defineConfig({
           }
         ]
       },
-      workbox: {
-        globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2}'],
-        // Deep links (e.g. /transactions) must open the app shell offline.
-        navigateFallback: '/index.html',
-        cleanupOutdatedCaches: true
-      }
+      injectManifest: { globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2}'] }
     })
   ]),
   resolve: {

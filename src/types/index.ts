@@ -67,6 +67,7 @@ export type WeekDay =
 export type DecimalSeparator = '.' | ','
 
 export interface Category {
+  clientId?: string | null
   position?: number
   id: number
   name: string
@@ -93,6 +94,7 @@ export interface Tag {
 }
 
 export interface Transaction {
+  clientId?: string | null
   accountId?: string | null
   account?: Account | null
   editedAt?: string | null
@@ -115,6 +117,7 @@ export interface Transaction {
 export type Language = 'en' | 'es'
 
 export interface User {
+  timeZone?: string
   id: number
   name: string
   email: string
@@ -126,6 +129,7 @@ export interface User {
 }
 
 export interface Profile {
+  timeZone?: string
   id: number
   name: string
   email: string
@@ -149,6 +153,7 @@ export interface PieSlice {
 }
 
 export interface DashboardResponse {
+  balanceSavedAt?: number
   earliestDate?: string | null
   globalBalance: number
   totalIncome: number
@@ -221,7 +226,7 @@ export interface CurrencyOption {
   name: string
 }
 
-export type BudgetPeriod = 'WEEK' | 'MONTH' | 'YEAR'
+export type BudgetPeriod = 'DAY' | 'WEEK' | 'MONTH' | 'YEAR'
 
 export interface Budget {
   id: number
@@ -247,13 +252,14 @@ export interface BudgetTotals {
 
 export interface BudgetsResponse {
   budgets: Budget[]
-  /** One entry per period: mixing WEEK, MONTH and YEAR would count movements repeatedly. */
+  /** One entry per period: mixing cycles would count movements repeatedly. */
   totals: BudgetTotals[]
 }
 
 export type RecurringFrequency = 'DAY' | 'WEEK' | 'MONTH' | 'YEAR'
 
 export interface RecurringRule {
+  clientId?: string | null
   tags?: Tag[]
   accountId?: string | null
   nextException?: {

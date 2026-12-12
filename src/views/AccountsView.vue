@@ -21,14 +21,16 @@
       translate(accountsError || transfersError)
     }}</v-alert>
     <AppPageSkeleton v-if="loading && !hasLoaded" page="accounts" :header="false" />
-    <v-row v-else
-      ><v-col v-for="account in accounts" :key="account.id" cols="12" sm="6" md="4" lg="3"
-        ><AppCard
+    <AppEntityGrid v-else>
+      <div v-for="account in orderedAccounts" :key="account.id" :data-account-card="account.id">
+        <AppCard
           ><AppCardBody>
             <AppEntityHeader
               :title="account.name"
               :icon="mdiWalletOutline"
               color="success"
+              subtitle-class="text-warning"
+              stack-actions
               :subtitle="
                 account.pendingArchive === 'restore'
                   ? translate('Restoration pending')
@@ -42,8 +44,18 @@
               <template #title
                 ><span class="font-weight-bold">{{ account.name }}</span></template
               >
-              <template #actions
-                ><AppIconButton
+              <template #actions>
+                <AppDragHandle
+                  v-if="!account.isMain"
+                  :label="translate('Reorder {0}; arrow keys move it', { 0: account.name })"
+                  :disabled="movableAccounts.length < 2"
+                  @pointerdown="startDrag($event, account.id)"
+                  @keydown.up.prevent="moveAccount(account.id, -1)"
+                  @keydown.down.prevent="moveAccount(account.id, 1)"
+                  @keydown.left.prevent="moveAccount(account.id, -1)"
+                  @keydown.right.prevent="moveAccount(account.id, 1)"
+                  @keydown.esc="cancelDrag" />
+                <AppIconButton
                   v-if="!account.archived"
                   :icon="mdiPencilOutline"
                   :label="translate('Edit {0}', { 0: account.name })"
@@ -71,14 +83,15 @@
                   @click="deletingAccount = account"
               /></template>
             </AppEntityHeader>
-            <p class="text-h6 mt-3 mb-0">
-              {{ cs }}{{ formatMoney(account.projectedBalance ?? account.balance) }}
-            </p>
-            <PendingBalance
-              :account="account"
-              :show-expected="false"
-            /> </AppCardBody></AppCard></v-col
-    ></v-row>
+            <div class="d-flex flex-wrap align-baseline ga-2 mt-3">
+              <p class="text-h6 mb-0 text-no-wrap">
+                {{ cs }}{{ formatMoney(account.projectedBalance ?? account.balance) }}
+              </p>
+              <PendingBalance :account="account" :show-expected="false" class="ms-auto text-end" />
+            </div> </AppCardBody
+        ></AppCard>
+      </div>
+    </AppEntityGrid>
     <AppCard
       :title="translate('Account Movements')"
       title-class="font-weight-bold"
@@ -294,6 +307,7 @@
 import { t as translate } from '@/i18n'
 import AppPageSkeleton from '@/components/AppPageSkeleton.vue'
 import AppSkeleton from '@/components/ui/AppSkeleton.vue'
+import AppEntityGrid from '@/components/ui/AppEntityGrid.vue'
 import AppEntityHeader from '@/components/ui/AppEntityHeader.vue'
 import { computed, onMounted, ref, watch } from 'vue'
 import { hiddenAccountMovementPaths, scheduleAccountMovementDelete } from '@/utils/undoDelete'
@@ -307,9 +321,15 @@ import {
   mdiDeleteOutline,
   mdiTuneVariant
 } from '@mdi/js'
-import { useAccounts } from '@/composables/useAccounts'
+import AppDragHandle from '@/components/ui/AppDragHandle.vue'
+import { useReorderableList } from '@/composables/useReorderableList'
+import { useSnackbar } from '@/composables/useSnackbar'
+import { saveAccountOrder, useAccounts } from '@/composables/useAccounts'
 import { useAsyncData } from '@/composables/useAsyncData'
-import { api, fetchJson } from '@/utils/api'
+import { api, fetchJson, isQueuedResponse } from '@/utils/api'
+import { pendingActivity } from '@/composables/usePendingActivity'
+import { parseMoneyInput } from '@/utils/moneyInput'
+import { readLocalTransactionSnapshot } from '@/utils/localTransactions'
 import { formatMoney, useCurrencySymbol } from '@/utils/currency'
 import type { Account, Transfer, BalanceAdjustment } from '@/types'
 import BalanceAdjustmentDialog from '@/components/BalanceAdjustmentDialog.vue'
@@ -330,6 +350,31 @@ import AppSelect from '@/components/ui/AppSelect.vue'
 import AppConfirmDialog from '@/components/ui/AppConfirmDialog.vue'
 const { accounts, loading, hasLoaded, run, error: accountsError } = useAccounts(),
   cs = useCurrencySymbol()
+const { showSnack } = useSnackbar()
+const pinnedAccounts = computed(() => accounts.value.filter(account => account.isMain))
+const {
+  ordered: movableAccounts,
+  startDrag,
+  move,
+  cancelDrag
+} = useReorderableList({
+  attribute: 'data-account-card',
+  busy: () => false,
+  source: () => accounts.value.filter(account => !account.isMain),
+  async save(rows) {
+    const ids = rows.map(row => row.id)
+    try {
+      saveAccountOrder(ids)
+    } catch {
+      showSnack('Could not save the account order on this device.', 'error')
+    }
+  }
+})
+const orderedAccounts = computed(() => [...pinnedAccounts.value, ...movableAccounts.value])
+function moveAccount(id: string, offset: number) {
+  const index = movableAccounts.value.findIndex(account => account.id === id)
+  if (index >= 0) void move(index, offset)
+}
 const accountDialog = ref(false),
   adjustmentDialog = ref(false),
   editingAdjustment = ref<BalanceAdjustment | null>(null),
@@ -358,42 +403,130 @@ function editAdjustment(adjustment: BalanceAdjustment) {
 }
 const historyAccountTitle = (account: Account) =>
   `${account.name}${account.isGoal ? ` (${translate('Goal')})` : ''}${account.archived ? ` (${translate('Archived')})` : ''}`
-const { data: historyAccounts, run: loadHistoryAccounts } = useAsyncData<Account[]>(
-  signal => fetchJson('/accounts?includeGoals=true', { signal }),
-  [],
-  { cacheKey: '/accounts?includeGoals=true' }
-)
+const { accounts: historyAccounts, run: loadHistoryAccounts } = useAccounts({ includeGoals: true })
 const url = () =>
   `/accounts/movements?page=${page.value}${accountFilter.value ? `&accountId=${encodeURIComponent(accountFilter.value)}` : ''}`
+type AccountHistory = {
+  items: ((Transfer & { kind: 'transfer' }) | BalanceAdjustment)[]
+  totalPages: number
+  page: number
+}
+async function localHistory(key: string) {
+  const query = new URLSearchParams(key.split('?')[1])
+  const accountId = query.get('accountId')
+  const requestedPage = Number(query.get('page'))
+  const snapshot = await readLocalTransactionSnapshot()
+  if (!snapshot?.data.ledger) return null
+
+  const { adjustments, transfers } = snapshot.data.ledger
+  const items: (AccountHistory['items'][number] & { createdAt: string })[] = adjustments
+    .filter(row => !accountId || row.accountId === accountId)
+    .map(row => ({
+      ...row,
+      date: row.effectiveDate,
+      previousBalance: row.previousBalance / 100,
+      balance: row.balance / 100
+    }))
+  const catalog = new Map(historyAccounts.value.map(account => [account.id, account]))
+  for (const row of transfers) {
+    if (accountId && row.sourceId !== accountId && row.destinationId !== accountId) continue
+    const source = catalog.get(row.sourceId)
+    const destination = catalog.get(row.destinationId)
+    if (!source || !destination) return null
+    items.push({ ...row, amount: row.amount / 100, kind: 'transfer', source, destination })
+  }
+  items.sort(
+    (a, b) =>
+      Date.parse(b.date) - Date.parse(a.date) ||
+      Date.parse(b.createdAt) - Date.parse(a.createdAt) ||
+      (a.id < b.id ? 1 : a.id === b.id ? 0 : -1)
+  )
+  const totalPages = Math.max(1, Math.ceil(items.length / 15))
+  const actualPage = Math.min(totalPages, Math.max(1, Math.floor(requestedPage) || 1))
+  return {
+    savedAt: snapshot.savedAt,
+    data: {
+      items: items.slice((actualPage - 1) * 15, actualPage * 15),
+      totalPages,
+      page: actualPage
+    }
+  }
+}
 const {
   data: history,
   loading: historyLoading,
   hasLoaded: historyLoaded,
   run: load,
   error: transfersError
-} = useAsyncData<{
-  items: ((Transfer & { kind: 'transfer' }) | BalanceAdjustment)[]
-  totalPages: number
-  page: number
-}>(signal => fetchJson(url(), { signal }), { items: [], totalPages: 1, page: 1 }, { cacheKey: url })
+} = useAsyncData<AccountHistory>(
+  (signal, key) => fetchJson(key ?? url(), { signal }),
+  { items: [], totalPages: 1, page: 1 },
+  { cacheKey: url, localData: localHistory }
+)
 async function refresh() {
-  await Promise.all([run(), load(), loadHistoryAccounts()])
+  await Promise.all([run(), loadHistoryAccounts(), load()])
 }
 const movementPath = (movement: (Transfer & { kind: 'transfer' }) | BalanceAdjustment) =>
   movement.kind === 'transfer'
     ? `/transfers/${movement.id}`
     : `/accounts/balance-adjustments/${encodeURIComponent(movement.id)}`
-const visibleMovements = computed(() =>
-  history.value.items.filter(
-    movement => !hiddenAccountMovementPaths.value.has(movementPath(movement))
-  )
-)
-watch(
-  () => history.value.page,
-  actual => {
-    if (actual !== page.value) page.value = actual
+const visibleMovements = computed(() => {
+  const rows = new Map(history.value.items.map(row => [movementPath(row), row]))
+  const catalog = new Map(historyAccounts.value.map(account => [account.id, account]))
+  for (const op of pendingActivity.value) {
+    if (
+      op.status === 'blocked' ||
+      op.method === 'DELETE' ||
+      !/^\/(transfers(?:\/[^/]+)?|accounts\/balance-adjustments\/[^/]+)$/.test(op.path)
+    )
+      continue
+    try {
+      const body = JSON.parse(op.body ?? '{}')
+      if (!body || typeof body.date !== 'string') continue
+      if (op.path.startsWith('/accounts/')) {
+        const original = rows.get(op.path)
+        const balance = parseMoneyInput(body.balance)
+        if (original && original.kind !== 'transfer' && balance !== null)
+          rows.set(op.path, { ...original, balance, date: body.date })
+        continue
+      }
+      const id = op.method === 'POST' ? body.id : op.path.split('/')[2]
+      const key = '/transfers/' + id
+      const source = catalog.get(body.sourceId)
+      const destination = catalog.get(body.destinationId)
+      const amount = parseMoneyInput(body.amount)
+      if (!source || !destination || !id || amount === null) continue
+      if (
+        accountFilter.value &&
+        accountFilter.value !== source.id &&
+        accountFilter.value !== destination.id
+      ) {
+        rows.delete(key)
+        continue
+      }
+      if (!rows.has(key) && page.value !== 1) continue
+      rows.set(key, {
+        id,
+        kind: 'transfer',
+        source,
+        destination,
+        amount,
+        sourceId: source.id,
+        destinationId: destination.id,
+        comment: body.comment ?? '',
+        date: body.date
+      })
+    } catch {
+      // Keep unreadable entries available for recovery in Pending Changes.
+    }
   }
-)
+  return [...rows.values()]
+    .filter(movement => !hiddenAccountMovementPaths.value.has(movementPath(movement)))
+    .sort((a, b) => Date.parse(b.date) - Date.parse(a.date))
+})
+watch([() => history.value.page, historyLoading], ([actual, loading]) => {
+  if (!loading && !transfersError.value && actual !== page.value) page.value = actual
+})
 watch(accountFilter, () => {
   page.value = 1
   void load()
@@ -411,7 +544,7 @@ async function mutate(path: string, method: string, body?: unknown) {
     restoring.value = null
     deletingAccount.value = null
     deletingAdjustment.value = null
-    await refresh()
+    if (!isQueuedResponse(res)) void refresh()
   } catch (e) {
     error.value = (e as Error).message
   } finally {

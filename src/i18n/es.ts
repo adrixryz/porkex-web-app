@@ -1,6 +1,17 @@
 const messages: Record<string, string> = {
-  'Dashboard totals and lists are unavailable until the account inclusion change is resolved and data refreshes.':
-    'Los totales y las listas del panel estarán disponibles cuando se resuelva el cambio de inclusión de la cuenta y se actualicen los datos.',
+  'The requested filters are unavailable. Refresh the catalog or clear the filters to continue.':
+    'Los filtros solicitados no están disponibles. Actualiza el catálogo o borra los filtros para continuar.',
+  'Refresh catalog': 'Actualizar catálogo',
+  'Showing the last available totals and lists. The account inclusion change has not been reflected yet.':
+    'Se muestran los últimos totales y listas disponibles. El cambio de inclusión de la cuenta aún no se refleja.',
+  'Server unavailable. Working locally.': 'Servidor no disponible. Usando datos locales.',
+  'Estimated balance': 'Saldo estimado',
+  'Transactions pending sync': 'Movimientos pendientes de sincronización',
+  'Estimated balance with pending changes': 'Saldo estimado con cambios pendientes',
+  'View pending changes': 'Ver cambios pendientes',
+  'Needs attention': 'Requiere atención',
+  'Edit pending sync': 'Edición pendiente de sincronización',
+  'Saved on this device': 'Guardado en este dispositivo',
   'Balance adjustment': 'Ajuste de saldo',
   ' The outcome could not be confirmed. Retry this same selection to safely confirm it.':
     ' No se pudo confirmar el resultado. Reintenta esta misma selección para confirmarlo de forma segura.',
@@ -46,7 +57,8 @@ const messages: Record<string, string> = {
   'Change saved on this device; waiting to sync.':
     'Cambio guardado en este dispositivo; pendiente de sincronización.',
   'Choose a valid date on or before today.': 'Elige una fecha válida que no sea posterior a hoy.',
-  'Choose a weekly, monthly or yearly budget.': 'Elige un presupuesto semanal, mensual o anual.',
+  'Choose a daily, weekly, monthly or yearly budget.':
+    'Elige un presupuesto diario, semanal, mensual o anual.',
   'Choose two available accounts. Savings goals can only transfer to or from a regular account.':
     'Elige dos cuentas disponibles. Las metas solo pueden transferir fondos desde o hacia una cuenta normal.',
   'Connect to the internet to transfer backup files.':
@@ -109,6 +121,14 @@ const messages: Record<string, string> = {
     'Resuelve tus cambios pendientes antes de restaurar todos los datos.',
   'Restore the archived account before changing its balance.':
     'Restaura la cuenta archivada antes de cambiar su saldo.',
+  'This category changed. Select the category again.':
+    'La categoría cambió. Vuelve a seleccionarla.',
+  'Move or discard the changes using this category before deleting it.':
+    'Reasigna o descarta los cambios que usan esta categoría antes de eliminarla.',
+  'Move or discard the changes using this category before changing its type.':
+    'Reasigna o descarta los cambios que usan esta categoría antes de cambiar su tipo.',
+  'The server did not return the category ID. Retry to finish syncing.':
+    'El servidor no devolvió el identificador de la categoría. Reintenta para terminar la sincronización.',
   'Retry the original change before editing: its outcome is unknown.':
     'Reintenta el cambio original antes de editarlo: se desconoce su resultado.',
   'Rule created!': '¡Regla creada!',
@@ -207,8 +227,6 @@ const messages: Record<string, string> = {
   'Brazilian Real': 'Real brasileño',
   'Mexican Peso': 'Peso mexicano',
   'Peruvian Sol': 'Sol peruano',
-  '{0} budget{1}': '{0} presupuesto{1}',
-  '{0}% used across budgets': '{0}% utilizado en los presupuestos',
   'No connection. Showing the last saved copy.':
     'Sin conexión. Se muestra la última copia guardada.',
   'a moment ago': 'hace un momento',
@@ -330,6 +348,10 @@ const messages: Record<string, string> = {
   'Registration availability could not be checked. Login is still available.':
     'No se pudo comprobar si el registro está disponible. Todavía puedes iniciar sesión.',
   'Remove {0}': 'Quitar {0}',
+  'Could not save the goal order on this device.':
+    'No se pudo guardar el orden de las metas en este dispositivo.',
+  'Could not save the account order on this device.':
+    'No se pudo guardar el orden de las cuentas en este dispositivo.',
   'Reorder {0}; arrow keys move it': 'Reordenar {0}; usa las flechas para moverlo',
   'Repeated in file': 'Repetida en el archivo',
   'Restoration pending': 'Restauración pendiente',
@@ -421,7 +443,12 @@ const messages: Record<string, string> = {
   'Last Month': 'El mes pasado',
   'Last Year': 'El año pasado',
   Today: 'Hoy',
+  'Choose date': 'Elegir fecha',
+  Clear: 'Borrar',
+  Previous: 'Anterior',
+  Next: 'Siguiente',
   Yesterday: 'Ayer',
+  'Every day': 'Cada día',
   'Every week': 'Cada semana',
   'Every month': 'Cada mes',
   'Every year': 'Cada año',
@@ -454,8 +481,10 @@ const messages: Record<string, string> = {
   'Account movements': 'Movimientos de cuentas',
   'Account Movements': 'Movimientos de cuentas',
   Accounts: 'Cuentas',
-  'Across all budgets': 'En todos los presupuestos',
   Actions: 'Acciones',
+  'No tags': 'Sin etiquetas',
+  'Only {tag}': 'Solo {tag}',
+  'Total by tag': 'Total por etiqueta',
   'Active filters:': 'Filtros activos:',
   Add: 'Agregar',
   'Add a new budget to start tracking your spending limits.':
@@ -539,6 +568,8 @@ const messages: Record<string, string> = {
   days: 'días',
   Days: 'Días',
   'Decimal separator': 'Separador decimal',
+  'Time zone': 'Zona horaria',
+  'Time zone updated.': 'Zona horaria actualizada.',
   'Default period': 'Período predeterminado',
   Delete: 'Eliminar',
   'Delete account?': '¿Eliminar cuenta?',
@@ -588,6 +619,7 @@ const messages: Record<string, string> = {
   From: 'Desde',
   'From account': 'Cuenta de origen',
   'Full Name': 'Nombre completo',
+  'View recurring rules': 'Ver reglas recurrentes',
   'Generated by a recurring rule': 'Generada por una regla recurrente',
   Goals: 'Metas',
   'Historical imports can leave accounts with negative balances. Review these totals before confirming.':
@@ -611,7 +643,6 @@ const messages: Record<string, string> = {
   'It has': 'Tiene',
   Its: 'Sus',
   'last month': 'el mes pasado',
-  Later: 'Más tarde',
   left: 'restante',
   'Loading account movements': 'Cargando movimientos de cuentas',
   'Loading page': 'Cargando página',
@@ -660,6 +691,11 @@ const messages: Record<string, string> = {
   'No expenses this month': 'No hay gastos este mes',
   'No favorites yet': 'Aún no hay favoritos',
   'No pending changes.': 'No hay cambios pendientes.',
+  'Updating offline data…': 'Actualizando datos sin conexión…',
+  'Offline data ready': 'Datos listos para usar sin conexión',
+  'Offline data download incomplete': 'Descarga de datos sin conexión incompleta',
+  'Offline data last updated {0}': 'Última actualización de los datos locales {0}',
+  'Last change confirmed on this device {0}': 'Último cambio confirmado en este dispositivo {0}',
   'No savings goals yet': 'Aún no hay metas de ahorro',
   'No transactions found': 'No se encontraron transacciones',
   'No transactions yet': 'Aún no hay transacciones',
@@ -668,13 +704,17 @@ const messages: Record<string, string> = {
     'Abre una plantilla, revísala y confírmala antes de guardar.',
   'Organize your income and expenses.': 'Organiza tus ingresos y gastos.',
   'Over by': 'Excedido por',
-  'Past dates are not backfilled: the rule starts at the next occurrence from today.':
-    'No se generan movimientos anteriores: la regla empieza en la próxima fecha a partir de hoy.',
+  'The first transaction is scheduled for the next occurrence after today.':
+    'La primera transacción se programará para la próxima fecha después de hoy.',
   'Pause "': '¿Pausar "',
   pending: 'pendiente',
   'pending change(s) will stay on this device and sync when you sign in to the same account.':
     'cambio(s) pendiente(s) permanecerán en este dispositivo y se sincronizarán cuando inicies sesión con la misma cuenta.',
   'Pending balance requires confirmation.': 'El saldo pendiente requiere confirmación.',
+  'Sync conflict. Review the blocked change before sending the remaining changes.':
+    'Conflicto de sincronización. Revisa el cambio bloqueado antes de enviar los demás.',
+  'A newer edit exists on the server. Edit your change to apply it again or discard it to keep the server version.':
+    'Hay una edición más reciente en el servidor. Edita tu cambio para volver a aplicarlo o descártalo para conservar la versión del servidor.',
   'Pending Changes': 'Cambios pendientes',
   period: 'período',
   Period: 'Período',
@@ -771,7 +811,6 @@ const messages: Record<string, string> = {
   'Toggle navigation': 'Abrir o cerrar navegación',
   'Top Category': 'Categoría principal',
   Total: 'Total',
-  'Total Budgeted': 'Total presupuestado',
   'Track your financial trends and patterns': 'Sigue tus tendencias y hábitos financieros',
   'Transaction breakdown type': 'Tipo de desglose de transacciones',
   'Transaction Preview': 'Vista previa de transacciones',

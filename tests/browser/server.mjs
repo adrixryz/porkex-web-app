@@ -295,6 +295,8 @@ const server = createServer(async (req, res) => {
           headers
         )
       }
+      if (url.pathname === '/api/transactions/local')
+        return json(res, { items: db.rows.map(decorate) }, 200, headers)
       if (url.pathname === '/api/transactions') {
         if (req.method === 'POST') {
           let row = db.rows.find(r => r.clientId === body.clientId)
@@ -326,6 +328,7 @@ const server = createServer(async (req, res) => {
             items: rows.slice((page - 1) * perPage, page * perPage).map(decorate),
             earliestDate: db.earliestDate === undefined ? '2000-01-01' : db.earliestDate,
             total: rows.length,
+            totalAmount: rows.reduce((sum, row) => sum + Math.round(row.amount * 100), 0) / 100,
             page,
             perPage,
             totalPages: Math.max(1, Math.ceil(rows.length / perPage))

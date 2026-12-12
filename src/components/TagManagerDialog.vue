@@ -169,11 +169,10 @@ async function write(path: string, method: string, body?: object) {
     if (!response.ok) throw new Error((await response.json()).error || 'Could not update tags.')
     const queued = isQueuedResponse(response)
     message.value = ''
-    showSnack(
-      queued ? 'Saved on this device; waiting to sync.' : 'Tags updated.',
-      queued ? 'info' : 'success'
-    )
-    if (!queued) await refreshTags(true)
+    if (!queued) {
+      showSnack('Tags updated.')
+      await refreshTags(true)
+    }
     return true
   } catch (error) {
     messageType.value = 'error'

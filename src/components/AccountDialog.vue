@@ -20,6 +20,7 @@
         />
         <AppMoneyField
           v-model="form.openingBalance"
+          autofocus
           :label="account ? translate('Current balance') : translate('Opening balance')"
           :min="0"
           :unchanged-value="account ? originalBalance : undefined"
@@ -94,13 +95,13 @@ watch(
   open => {
     if (open) {
       void fetchAccounts()
-      originalBalance.value = props.account?.balance ?? 0
+      originalBalance.value = props.account?.projectedBalance ?? props.account?.balance ?? 0
       id = crypto.randomUUID()
       editStamp = createEditStamp()
       form.value = {
         name: props.account?.name ?? '',
         excludeFromTotalBalance: props.account?.excludeFromTotalBalance ?? false,
-        openingBalance: String(props.account?.balance ?? 0)
+        openingBalance: String(originalBalance.value)
       }
       clean.value = JSON.stringify(form.value)
       error.value = ''
@@ -126,7 +127,10 @@ async function save() {
       method: props.account ? 'PUT' : 'POST',
       body: JSON.stringify({
         name: form.value.name,
-        excludeFromTotalBalance: form.value.excludeFromTotalBalance,
+        ...(!props.account ||
+        form.value.excludeFromTotalBalance !== (props.account.excludeFromTotalBalance ?? false)
+          ? { excludeFromTotalBalance: form.value.excludeFromTotalBalance }
+          : {}),
         ...(props.account
           ? balanceUnchanged.value
             ? {}
@@ -137,11 +141,7 @@ async function save() {
       })
     })
     if (!res.ok) throw new Error((await res.json()).error)
-    showSnack(
-      isQueuedResponse(res)
-        ? 'Account saved on this device. Pending synchronization.'
-        : 'Account saved.'
-    )
+    if (!isQueuedResponse(res)) showSnack('Account saved.')
     emit('saved')
     emit('update:modelValue', false)
   } catch (e) {

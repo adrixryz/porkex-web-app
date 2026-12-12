@@ -60,8 +60,8 @@ describe('toDateInput', () => {
 })
 
 describe('todayInput', () => {
-  it('is the LOCAL calendar day, which is what the date picker shows', () => {
-    expect(todayInput()).toBe(localYmd(new Date()))
+  it('is the financial calendar day of the legacy Lima account', () => {
+    expect(todayInput()).toBe(new Date().toLocaleDateString('sv-SE', { timeZone: 'America/Lima' }))
   })
 })
 

@@ -7,7 +7,10 @@
       :selection="csvExportSelection"
     />
     <!-- LOADING SKELETON -->
-    <AppPageSkeleton v-if="loading && !initialLoadComplete" page="transactions" />
+    <AppPageSkeleton
+      v-if="loading && !initialLoadComplete && !pendingActivity.length"
+      page="transactions"
+    />
     <template v-else>
       <AppPageHeader
         :title="translate('Transactions')"
@@ -57,29 +60,24 @@
                   @previous="navigate(-1)"
                   @next="navigate(1)"
                 />
-                <div
-                  v-else
-                  class="period-navigation d-flex flex-column flex-sm-row align-stretch align-sm-center ga-3"
-                >
-                  <AppTextField
+                <div v-else class="period-navigation custom-range">
+                  <AppDateField
                     v-model="customFrom"
+                    clearable
                     :label="translate('From')"
-                    type="date"
                     :max="todayInput()"
                     density="compact"
                     hide-details
-                    class="flex-grow-1"
-                  ></AppTextField>
-                  <AppTextField
+                  />
+                  <AppDateField
                     v-model="customTo"
+                    clearable
                     :label="translate('To')"
-                    type="date"
                     :max="todayInput()"
                     density="compact"
                     hide-details
-                    class="flex-grow-1"
-                  ></AppTextField>
-                  <AppButton color="primary" @click="reload" class="flex-grow-1 flex-sm-grow-0">
+                  />
+                  <AppButton color="primary" @click="reload">
                     {{ translate('Apply') }}
                   </AppButton>
                 </div>
@@ -153,18 +151,30 @@
                 }}</span>
                 <v-chip
                   v-if="filterTag"
-                  size="small"
+                  size="x-small"
+                  class="filter-pill"
+                  variant="flat"
                   color="primary"
                   closable
                   @click:close="filterTag = null"
                   >{{ selectedTagName }}</v-chip
                 >
-                <v-chip v-if="searchQuery" size="x-small" closable @click:close="searchQuery = ''"
+                <v-chip
+                  v-if="searchQuery"
+                  size="x-small"
+                  class="filter-pill"
+                  variant="flat"
+                  color="teal-darken-2"
+                  closable
+                  @click:close="searchQuery = ''"
                   >"{{ searchQuery }}"</v-chip
                 >
                 <v-chip
                   v-if="filterAccount !== null"
                   size="x-small"
+                  class="filter-pill"
+                  variant="flat"
+                  color="success"
                   closable
                   @click:close="filterAccount = null"
                 >
@@ -172,21 +182,25 @@
                     accounts.find(account => account.id === filterAccount)?.name ||
                     translate('Selected')
                   }}
-                  {{ translate('Account') }}
                 </v-chip>
                 <v-chip
                   v-if="filterCategory !== null"
                   size="x-small"
+                  class="filter-pill"
+                  variant="flat"
+                  :color="activeCategory?.color ?? 'purple'"
+                  :style="{ color: textOn(activeCategory?.color ?? null) }"
                   closable
                   @click:close="filterCategory = null"
                 >
-                  {{
-                    categories?.find(c => c.id === filterCategory)?.name || translate('Category')
-                  }}
+                  {{ activeCategory?.name || translate('Category') }}
                 </v-chip>
                 <v-chip
                   v-if="minBound !== null"
                   size="x-small"
+                  class="filter-pill"
+                  variant="flat"
+                  color="grey-darken-2"
                   closable
                   @click:close="minAmount = ''"
                 >
@@ -195,6 +209,9 @@
                 <v-chip
                   v-if="maxBound !== null"
                   size="x-small"
+                  class="filter-pill"
+                  variant="flat"
+                  color="grey-darken-2"
                   closable
                   @click:close="maxAmount = ''"
                 >
@@ -235,18 +252,52 @@
       <!-- TABLE -->
       <v-row>
         <v-col cols="12">
-          <AppCard
-            class="overflow-hidden"
-            :aria-busy="loading"
-            :title="`${translate('Total')}: ${totalAmount === null ? '—' : cs + formatMoney(totalAmount)}`"
-          >
-            <AppCardBody padding="pa-0">
-              <div v-if="loading" role="status" :aria-label="translate('Loading transactions')">
+          <AppCard class="overflow-hidden" :aria-busy="loading">
+            <template #title>
+              <span class="transaction-total font-weight-medium">
+                <v-menu v-if="canShowTagTotals" open-on-hover open-on-click location="bottom start">
+                  <template #activator="{ props: activator }">
+                    <button type="button" class="total-trigger" v-bind="activator">
+                      {{ totalLabel }}
+                    </button>
+                  </template>
+                  <dl class="tag-total-tooltip" :aria-label="translate('Total by tag')">
+                    <div
+                      v-for="tag in tagBreakdown"
+                      :key="tag.id ?? 'untagged'"
+                      class="d-flex align-baseline justify-space-between ga-3"
+                    >
+                      <dt>{{ tag.name }}</dt>
+                      <dd class="text-no-wrap">{{ cs }}{{ formatMoney(tag.cents / 100) }}</dd>
+                    </div>
+                  </dl>
+                </v-menu>
+                <span v-else>{{ totalLabel }}</span>
+              </span>
+            </template>
+            <AppCardBody ref="transactionList" padding="pa-0">
+              <v-alert v-if="hasUnresolvedFilters" type="warning" class="ma-4">
+                {{
+                  translate(
+                    'The requested filters are unavailable. Refresh the catalog or clear the filters to continue.'
+                  )
+                }}
+                <div class="mt-2">
+                  <AppButton variant="text" :loading="catalogRefreshing" @click="refreshCatalogues">
+                    {{ translate('Refresh catalog') }}
+                  </AppButton>
+                </div>
+              </v-alert>
+              <div
+                v-else-if="loading && !transactions.length"
+                role="status"
+                :aria-label="translate('Loading transactions')"
+              >
                 <AppSkeleton type="rows" :rows="4" />
               </div>
               <!-- MOBILE LIST -->
               <v-list
-                v-else-if="mobile && transactions.length > 0"
+                v-else-if="compactList && transactions.length > 0"
                 lines="two"
                 bg-color="transparent"
                 class="py-0"
@@ -259,23 +310,30 @@
                       selectable-tags
                       :selected-tag-id="filterTag"
                       @select-tag="toggleTag"
+                      ><template v-if="pendingOperations.has(tx.id)" #status>
+                        <PendingTransactionButton /> </template
                       ><template #actions
                         ><div class="d-flex justify-end mt-1">
-                          <AppIconButton
-                            :icon="mdiPencilOutline"
-                            :label="
-                              translate('Edit {0}', { 0: tx.description || tx.category?.name })
-                            "
-                            :size="32"
-                            color="primary"
-                            @click="editTx(tx)"
+                          <PendingMovementActions
+                            v-if="pendingOperations.has(tx.id)"
+                            :transaction="tx"
+                            :operation-id="pendingOperations.get(tx.id)!.id"
                           />
-                          <MovementShortcutsMenu
-                            :size="32"
-                            @duplicate="duplicate(tx)"
-                            @favorite="duplicate(tx, true)"
-                            @delete="confirmDelete(tx)"
-                          /></div></template
+                          <template v-else-if="tx.id > 0">
+                            <AppIconButton
+                              :icon="mdiPencilOutline"
+                              :label="
+                                translate('Edit {0}', { 0: tx.description || tx.category?.name })
+                              "
+                              :size="32"
+                              color="primary"
+                              @click="editTx(tx)" />
+                            <MovementShortcutsMenu
+                              :size="32"
+                              @duplicate="duplicate(tx)"
+                              @favorite="duplicate(tx, true)"
+                              @delete="confirmDelete(tx)"
+                          /></template></div></template
                     ></TransactionSummary>
                   </v-list-item>
                   <v-divider
@@ -354,7 +412,9 @@
                   </thead>
                   <tbody>
                     <tr v-for="tx in transactions" :key="tx.id" class="hover-row">
-                      <td class="text-on-surface-variant">{{ formatDateOnly(tx.date) }}</td>
+                      <td class="text-on-surface-variant">
+                        {{ formatDateOnly(tx.date) }}
+                      </td>
                       <td class="account-cell text-white" :title="tx.account?.name || 'Main'">
                         {{ tx.account?.name || 'Main' }}
                       </td>
@@ -380,13 +440,17 @@
                         class="font-weight-medium description-cell"
                         :title="tx.comment ?? tx.description ?? ''"
                       >
-                        <v-icon
+                        <AppIconButton
                           v-if="tx.recurringId"
                           :icon="mdiRepeat"
-                          size="14"
-                          class="mr-1 text-on-surface-variant"
-                          :aria-label="translate('Generated by a recurring rule')"
-                        ></v-icon>
+                          quiet
+                          :size="20"
+                          :icon-size="14"
+                          color="on-surface-variant"
+                          :to="{ name: 'recurring' }"
+                          :label="translate('View recurring rules')"
+                        />
+                        <PendingTransactionButton v-if="pendingOperations.has(tx.id)" />
                         {{ tx.comment ?? tx.description ?? '' }}
                       </td>
                       <td
@@ -396,7 +460,12 @@
                         {{ tx.type === 'Income' ? '+' : '-' }}{{ cs }}{{ formatMoney(tx.amount) }}
                       </td>
                       <td class="text-center transaction-actions-cell">
-                        <div class="d-inline-flex flex-nowrap align-center">
+                        <PendingMovementActions
+                          v-if="pendingOperations.has(tx.id)"
+                          :transaction="tx"
+                          :operation-id="pendingOperations.get(tx.id)!.id"
+                        />
+                        <div v-else-if="tx.id > 0" class="d-inline-flex flex-nowrap align-center">
                           <AppIconButton
                             :icon="mdiPencilOutline"
                             :label="
@@ -453,7 +522,7 @@
 
             <!-- PAGINATION -->
             <div
-              v-if="totalPages > 1"
+              v-if="!hasUnresolvedFilters && totalPages > 1"
               class="d-flex justify-center pa-4 border-t border-outline-variant"
             >
               <v-pagination
@@ -475,7 +544,7 @@
             <AppActionButton
               :icon="mdiDownload"
               :loading="exporting"
-              :disabled="isOffline || exporting || !!amountFilterError"
+              :disabled="isOffline || exporting || !!amountFilterError || hasUnresolvedFilters"
               @click="prepareCsvExport"
               >{{ translate('Export CSV') }}</AppActionButton
             >
@@ -512,19 +581,30 @@
 <script setup lang="ts">
 import { t as translate } from '@/i18n'
 import { catalogId, catalogSlug } from '@/utils/catalogSlugs'
+import { useProjectedCategories } from '@/composables/useProjectedCatalog'
 import AppSkeleton from '@/components/ui/AppSkeleton.vue'
 import AppPageSkeleton from '@/components/AppPageSkeleton.vue'
+import PendingTransactionButton from '@/components/PendingTransactionButton.vue'
+import PendingMovementActions from '@/components/PendingMovementActions.vue'
+import { queryLocalTransactions, sortTransactions } from '@/utils/transactionQueries'
+import {
+  localMovementChanges,
+  pendingTransactions,
+  projectedCreates
+} from '@/composables/pendingTransactions'
+import { pendingActivity } from '@/composables/usePendingActivity'
 import AppMoneyField from '@/components/ui/AppMoneyField.vue'
 import MovementCsvImportDialog from '@/components/MovementCsvImportDialog.vue'
 import MovementCsvExportDialog from '@/components/MovementCsvExportDialog.vue'
 import type { CsvExportSelection } from '@/utils/movementCsv'
 import { moneyInputError, parseMoneyInput } from '@/utils/moneyInput'
-import { isOffline } from '@/utils/connection'
+import { isOffline, isServerUnavailable } from '@/utils/connection'
+import { offlineReady } from '@/utils/offlineStatus'
 import MovementShortcutsMenu from '@/components/MovementShortcutsMenu.vue'
 import QuickActions from '@/components/QuickActions.vue'
 import { movementDraft } from '@/utils/movementDraft'
 import type { MovementDraft } from '@/types'
-import { mutationFeedback } from '@/utils/mutationFeedback'
+import { notifyMutation } from '@/utils/mutationFeedback'
 import { ref, onMounted, computed, watch, onUnmounted, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAsyncData } from '@/composables/useAsyncData'
@@ -551,7 +631,9 @@ import AppSegmentedControl from '@/components/ui/AppSegmentedControl.vue'
 import { normalizeTransactionType } from '@/utils/transactionTypes'
 import AppSelect from '@/components/ui/AppSelect.vue'
 import AppTextField from '@/components/ui/AppTextField.vue'
+import AppDateField from '@/components/ui/AppDateField.vue'
 import { fetchJson, getUser } from '@/utils/api'
+import { currentTransactionSnapshot, readLocalTransactions } from '@/utils/localTransactions'
 import { formatMoney, useCurrencySymbol } from '@/utils/currency'
 import {
   formatPeriodLabel,
@@ -580,6 +662,19 @@ import {
 const route = useRoute()
 const router = useRouter()
 const { mobile } = useDisplay()
+const transactionList = ref<InstanceType<typeof AppCardBody>>()
+const listWidth = ref(0)
+const compactList = computed(() => mobile.value || (listWidth.value > 0 && listWidth.value < 850))
+watch(transactionList, (body, _, onCleanup) => {
+  const element = body?.$el
+  if (!(element instanceof HTMLElement)) return
+  listWidth.value = element.clientWidth
+  const observer = new ResizeObserver(([entry]) => {
+    listWidth.value = entry?.contentRect.width ?? 0
+  })
+  observer.observe(element)
+  onCleanup(() => observer.disconnect())
+})
 const cs = useCurrencySymbol()
 const { showSnack } = useSnackbar()
 
@@ -588,7 +683,7 @@ const csvExportOpen = ref(false)
 const csvExportSelection = ref<CsvExportSelection | null>(null)
 const exporting = ref(false)
 function prepareCsvExport() {
-  if (exporting.value || amountFilterError.value) return
+  if (exporting.value || amountFilterError.value || hasUnresolvedFilters.value) return
   const url = transactionsUrl()
   const query = new URLSearchParams(url.split('?')[1])
   const accountId = query.get('accountId')
@@ -642,7 +737,7 @@ const dialog = ref(false)
 const dialogType = ref<'Income' | 'Expense'>('Expense')
 const editingTx = ref<Transaction | null>(null)
 
-// Search, filters, sorting & pagination (server-side)
+// Search, filters, sorting and pagination use the same query online and locally.
 const searchQuery = ref('')
 const filterType = ref<'Income' | 'Expense'>('Expense')
 const filterTag = ref<string | null>(null)
@@ -663,6 +758,9 @@ function toggleTag(id: string) {
 const filterCategory = ref<number | null>(null)
 const filterAccount = ref<string | null>(null)
 const { accounts, run: fetchAccounts } = useAccounts()
+const unresolvedFilters = ref<Record<string, string>>({})
+const hasUnresolvedFilters = computed(() => Object.keys(unresolvedFilters.value).length > 0)
+const catalogRefreshing = ref(false)
 const accountOptions = computed(() =>
   accounts.value.map(account => ({
     title: account.archived ? translate('{0} (Archived)', { 0: account.name }) : account.name,
@@ -685,8 +783,7 @@ const customTo = ref('')
 
 // Nothing in this view looks ahead of today. The periods walk back from the
 // current one (`offset` is zero or negative) and the custom bounds cap at
-// today: the date inputs use it as their `max`, and anything typed, pasted or
-// bookmarked beyond it snaps back to today.
+// today. The calendar disables later dates and bookmarked bounds are clamped.
 const capAtToday = (value: string) => (value > todayInput() ? todayInput() : value)
 watch([customFrom, customTo], () => {
   customFrom.value = capAtToday(customFrom.value)
@@ -726,30 +823,70 @@ const transactionsUrl = () => {
 }
 
 const {
-  data: list,
+  data: confirmedList,
   loading,
+  savedAt: listSavedAt,
   hasLoaded: listHasLoaded,
   isStale: listIsStale,
   error: listError,
   run: fetchTransactions
 } = useAsyncData<TransactionsResponse>(
-  signal =>
-    amountFilterError.value
-      ? Promise.reject(new Error(amountFilterError.value))
-      : fetchJson<TransactionsResponse>(transactionsUrl(), { signal }),
+  (signal, key) => fetchJson<TransactionsResponse>(key ?? transactionsUrl(), { signal }),
   { items: [], total: 0, page: 1, perPage: PER_PAGE, totalPages: 1 },
-  { cacheKey: transactionsUrl }
+  {
+    cacheKey: transactionsUrl,
+    enabled: () => !hasUnresolvedFilters.value && !amountFilterError.value,
+    localData: key => readLocalTransactions(key, accounts.value.find(account => account.isMain)?.id)
+  }
 )
 const initialLoadComplete = ref(false)
 
-const { data: categories, run: fetchCategories } = useAsyncData<Category[]>(
+const { data: confirmedCategories, run: fetchCategories } = useAsyncData<Category[]>(
   signal => fetchJson<Category[]>('/categories', { signal }),
   [],
   { cacheKey: '/categories' }
 )
 
-const transactions = computed(() =>
-  (list.value?.items ?? []).filter(tx => !hiddenTransactionIds.value.has(tx.id))
+const categories = useProjectedCategories(confirmedCategories)
+const activeCategory = computed(() =>
+  categories.value.find(category => category.id === filterCategory.value)
+)
+
+const projectedList = computed(() => {
+  const changes = localMovementChanges.value
+  if (!changes) return null
+  const query = new URLSearchParams(transactionsUrl().split('?')[1])
+  const main = accounts.value.find(row => row.isMain)?.id ?? `main-${getUser()?.id}`
+  return queryLocalTransactions(changes.items, query, main)
+})
+const list = computed(() => projectedList.value ?? confirmedList.value)
+const transactions = computed(() => {
+  if (projectedList.value) return projectedList.value.items
+  // Before the full history is available, keep the cached page intact and
+  // show local rows on the first page only.
+  const rows = confirmedList.value.items.filter(tx => !hiddenTransactionIds.value.has(tx.id))
+  if (page.value !== 1 || !pendingRows.value.length) return rows
+  const edited = new Set(
+    pendingRows.value
+      .filter(item => item.operation.method === 'PUT')
+      .map(item => Number(item.operation.path.split('/')[2]))
+  )
+  return sortTransactions(
+    [...rows.filter(tx => !edited.has(tx.id)), ...pendingRows.value.map(item => item.transaction)],
+    sortBy.value,
+    order.value
+  )
+})
+const pendingRows = computed(() =>
+  pendingTransactions({
+    accounts: accounts.value,
+    categories: categories.value,
+    query: transactionsUrl().split('?')[1] ?? '',
+    confirmed: confirmedList.value.items
+  })
+)
+const pendingOperations = computed(
+  () => new Map(pendingRows.value.map(row => [row.transaction.id, row.operation]))
 )
 const awaitingDeletionRefresh = ref(false)
 const pendingTransactionDelete = computed(() => {
@@ -775,13 +912,15 @@ function onTransactionDeleteConfirmed(event: Event) {
 }
 window.addEventListener('porkex-delete-confirmed', onTransactionDeleteConfirmed)
 watch(
-  [list, listHasLoaded, listIsStale],
+  [confirmedList, listHasLoaded, listIsStale],
   () => {
     if (listHasLoaded.value && !listIsStale.value) awaitingDeletionRefresh.value = false
   },
   { flush: 'post' }
 )
 const totalAmount = computed(() => {
+  if (hasUnresolvedFilters.value) return null
+  if (projectedList.value) return projectedList.value.totalAmount ?? null
   const response = list.value
   // The initial empty value is not a successful zero-total response. Show a
   // total only after a successful request or when a saved copy is on screen.
@@ -795,11 +934,63 @@ const totalAmount = computed(() => {
     return null
   // Older cached responses have no aggregate. Only calculate a fallback when
   // the cached page contains every matching movement.
+  const pendingCents = projectedCreates(pendingRows.value, listSavedAt.value).reduce(
+    (sum, row) => sum + Math.round(row.amount * 100),
+    0
+  )
   if (typeof response.totalAmount !== 'number') {
     if (response.total > response.items.length) return null
-    return transactions.value.reduce((sum, tx) => sum + Math.round(tx.amount * 100), 0) / 100
+    return response.items.reduce((sum, tx) => sum + Math.round(tx.amount * 100), pendingCents) / 100
   }
-  return response.totalAmount
+  return (Math.round(response.totalAmount * 100) + pendingCents) / 100
+})
+const totalLabel = computed(
+  () =>
+    translate('Total') +
+    ': ' +
+    (totalAmount.value === null ? '—' : cs.value + formatMoney(totalAmount.value))
+)
+const canShowTagTotals = computed(
+  () =>
+    totalAmount.value !== null &&
+    totalAmount.value > 0 &&
+    (!!currentTransactionSnapshot() ||
+      confirmedList.value.total === confirmedList.value.items.length)
+)
+const tagBreakdown = computed(() => {
+  const snapshot = currentTransactionSnapshot()
+  const source = localMovementChanges.value?.items ?? snapshot?.data.items ?? transactions.value
+  const query = new URLSearchParams(transactionsUrl().split('?')[1])
+  query.set('page', '1')
+  query.set('perPage', String(Math.max(1, source.length)))
+  const main = accounts.value.find(row => row.isMain)?.id ?? 'main-' + getUser()?.id
+  const rows = queryLocalTransactions(source, query, main).items
+  const sums = new Map<string | null, { id: string | null; name: string; cents: number }>()
+  const catalog = new Map(
+    tagCatalog.value.flatMap(tag => [tag.id, ...(tag.aliases ?? [])].map(id => [id, tag] as const))
+  )
+  const selected = filterTag.value
+  const selectedId = selected && (catalog.get(selected)?.id ?? selected)
+  for (const row of rows) {
+    const tags = new Map(
+      (row.tags ?? []).map(raw => {
+        const tag = catalog.get(raw.id) ?? raw
+        return [tag.id, tag.name] as const
+      })
+    )
+    if (selectedId) {
+      const name = tags.get(selectedId) ?? selectedTagName.value
+      tags.delete(selectedId)
+      if (!tags.size) tags.set(selectedId, translate('Only {tag}', { tag: name }))
+    }
+    const groups = tags.size ? tags.entries() : ([[null, translate('No tags')]] as const)
+    for (const [id, name] of groups) {
+      const sum = sums.get(id) ?? { id, name, cents: 0 }
+      sum.cents += Math.round(row.amount * 100)
+      sums.set(id, sum)
+    }
+  }
+  return [...sums.values()].sort((a, b) => b.cents - a.cents || a.name.localeCompare(b.name))
 })
 const totalPages = computed(() => list.value?.totalPages ?? 1)
 
@@ -861,6 +1052,7 @@ const amountFilterError = computed(
 
 const hasActiveFilters = computed(
   () =>
+    hasUnresolvedFilters.value ||
     !!searchQuery.value.trim() ||
     filterCategory.value !== null ||
     filterAccount.value !== null ||
@@ -870,12 +1062,15 @@ const hasActiveFilters = computed(
 )
 
 const clearFilters = () => {
+  const hadUnresolved = hasUnresolvedFilters.value
+  unresolvedFilters.value = {}
   searchQuery.value = ''
   filterCategory.value = null
   filterAccount.value = null
   filterTag.value = null
   minAmount.value = ''
   maxAmount.value = ''
+  if (hadUnresolved) reload()
 }
 
 const getDateRange = () => {
@@ -904,7 +1099,7 @@ const getDateRange = () => {
     from = customFrom.value
       ? (parseDateOnly(customFrom.value) ?? new Date(2000, 0, 1))
       : new Date(2000, 0, 1)
-    to = customTo.value ? (parseDateOnly(customTo.value) ?? new Date()) : new Date()
+    to = customTo.value ? (parseDateOnly(customTo.value) ?? now) : now
   }
   return { from, to }
 }
@@ -918,6 +1113,32 @@ const periodLabel = computed(() => {
 // ── Filters mirrored in the URL ───────────────────────────────────────────
 // They survive a reload, can be bookmarked and the Back button works.
 const TYPES = ['Income', 'Expense'] as const
+
+function resolveCatalogueFilters() {
+  const q = route.query
+  const tag = catalogId(q.tag ?? q.tagId, tagCatalog.value, q.tag === undefined)
+  const account = catalogId(q.account ?? q.accountId, accounts.value, q.account === undefined)
+  const category = catalogId(q.category, categories.value ?? [])
+  const unresolved: Record<string, string> = {}
+  const values = [
+    [q.tag === undefined ? 'tagId' : 'tag', q.tag ?? q.tagId, tag],
+    [q.account === undefined ? 'accountId' : 'account', q.account ?? q.accountId, account],
+    ['category', q.category, category]
+  ] as const
+  for (const [key, raw, id] of values) {
+    if (id === null && typeof raw === 'string' && raw) unresolved[key] = raw
+  }
+  return { tag, account, category, unresolved }
+}
+
+async function refreshCatalogues() {
+  catalogRefreshing.value = true
+  try {
+    await Promise.all([fetchCategories(), fetchAccounts(), refreshTags()])
+  } finally {
+    catalogRefreshing.value = false
+  }
+}
 
 function readRouteQuery() {
   const q = route.query
@@ -942,10 +1163,12 @@ function readRouteQuery() {
   if (typeof type === 'string' && (TYPES as readonly string[]).includes(type)) {
     filterType.value = type as typeof filterType.value
   }
-  filterTag.value = catalogId(q.tag ?? q.tagId, tagCatalog.value, q.tag === undefined)
+  const filters = resolveCatalogueFilters()
+  unresolvedFilters.value = filters.unresolved
+  filterTag.value = filters.tag
   if (typeof q.search === 'string') searchQuery.value = q.search
-  filterAccount.value = catalogId(q.account ?? q.accountId, accounts.value, q.account === undefined)
-  filterCategory.value = catalogId(q.category, categories.value ?? [])
+  filterAccount.value = filters.account
+  filterCategory.value = filters.category
   if (typeof q.min === 'string') minAmount.value = q.min
   if (typeof q.max === 'string') maxAmount.value = q.max
   if (typeof q.sort === 'string') {
@@ -967,13 +1190,19 @@ function readRouteQuery() {
 }
 
 async function syncRouteQuery(mode: 'push' | 'replace' = 'replace') {
-  const query: Record<string, string> = { period: periodMode.value }
-  if (filterTag.value) query.tag = catalogSlug(filterTag.value, tagCatalog.value)
+  const query: Record<string, string> = { ...unresolvedFilters.value, period: periodMode.value }
+  if (filterTag.value) {
+    delete query.tagId
+    query.tag = catalogSlug(filterTag.value, tagCatalog.value)
+  }
   query.type = filterType.value
   if (searchQuery.value.trim()) query.search = searchQuery.value.trim()
   if (filterCategory.value !== null)
     query.category = catalogSlug(filterCategory.value, categories.value ?? [])
-  if (filterAccount.value !== null) query.account = catalogSlug(filterAccount.value, accounts.value)
+  if (filterAccount.value !== null) {
+    delete query.accountId
+    query.account = catalogSlug(filterAccount.value, accounts.value)
+  }
   if (minBound.value !== null) query.min = String(minBound.value)
   if (maxBound.value !== null) query.max = String(maxBound.value)
   query.sort = `${sortBy.value}:${order.value}`
@@ -1006,7 +1235,7 @@ const reload = (_event?: unknown, mode: 'push' | 'replace' = 'push', resetPage =
 }
 
 const load = async () => {
-  if (amountFilterError.value) {
+  if (amountFilterError.value || hasUnresolvedFilters.value) {
     loading.value = false
     initialLoadComplete.value = true
     return
@@ -1031,6 +1260,14 @@ const navigate = (dir: number) => {
   offset.value += dir
   reload()
 }
+watch(todayInput, () => {
+  if (hydrating) return
+  if (periodMode.value === 'custom') {
+    customFrom.value = capAtToday(customFrom.value)
+    customTo.value = capAtToday(customTo.value)
+  }
+  reload(undefined, 'replace', false)
+})
 watch(periodMode, () => {
   if (hydrating) return
   offset.value = 0
@@ -1062,7 +1299,10 @@ let hydrating = false
 watch([searchQuery, minAmount, maxAmount], () => {
   if (hydrating) return
   window.clearTimeout(searchTimer)
-  searchTimer = window.setTimeout(() => reload(undefined, 'replace'), 350)
+  searchTimer = window.setTimeout(
+    () => reload(undefined, 'replace'),
+    isOffline.value || isServerUnavailable.value || offlineReady.value ? 0 : 350
+  )
 })
 
 watch([filterType, filterAccount, filterCategory, filterTag, sortOption], () => reload())
@@ -1101,13 +1341,7 @@ const onSaved = async ({
   queued: boolean
   superseded?: boolean
 }) => {
-  showSnack(
-    ...mutationFeedback(
-      queued,
-      isEditing ? 'Transaction updated!' : 'Transaction saved!',
-      superseded
-    )
-  )
+  notifyMutation(queued, isEditing ? 'Transaction updated!' : 'Transaction saved!', superseded)
 }
 
 const confirmDelete = (tx: Transaction) => {
@@ -1130,9 +1364,16 @@ const doDelete = async () => {
 }
 
 watch(
-  () => list.value?.page,
-  actual => {
-    if (actual && actual !== page.value && !loading.value) {
+  [() => list.value?.page, loading, listIsStale, isOffline],
+  ([actual, busy, stale, offline]) => {
+    if (
+      actual &&
+      actual !== page.value &&
+      !busy &&
+      (!stale || offline || offlineReady.value) &&
+      !hydrating &&
+      !hasUnresolvedFilters.value
+    ) {
       hydrating = true
       page.value = actual
       void nextTick().then(async () => {
@@ -1152,8 +1393,19 @@ async function restoreRoute() {
   await syncRouteQuery()
   await nextTick()
   hydrating = false
+  if (tryResolveCatalogueFilters()) return
   await load()
 }
+
+function tryResolveCatalogueFilters() {
+  if (hydrating || !hasUnresolvedFilters.value) return false
+  const { unresolved } = resolveCatalogueFilters()
+  if (Object.keys(unresolved).length >= Object.keys(unresolvedFilters.value).length) return false
+  void restoreRoute()
+  return true
+}
+
+watch([accounts, categories, tagCatalog], tryResolveCatalogueFilters)
 
 watch(
   () => route.query,
@@ -1161,20 +1413,46 @@ watch(
     if (!hydrating) void restoreRoute()
   }
 )
-onMounted(async () => {
-  const catalogues = Promise.all([fetchCategories(), fetchAccounts(), refreshTags()])
-  const q = route.query
-  const needsCatalogue =
-    ((q.account ?? q.accountId) &&
-      !catalogId(q.account ?? q.accountId, accounts.value, q.account === undefined)) ||
-    ((q.tag ?? q.tagId) && !catalogId(q.tag ?? q.tagId, tagCatalog.value, q.tag === undefined)) ||
-    (q.category && !catalogId(q.category, categories.value ?? []))
-  if (needsCatalogue) await catalogues
-  await restoreRoute()
+onMounted(() => {
+  void refreshCatalogues()
+  void restoreRoute()
 })
 </script>
 
 <style scoped>
+.filter-pill {
+  font-size: 10px;
+}
+.transaction-total {
+  font-size: 16px;
+  line-height: 24px;
+}
+.total-trigger {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  -webkit-tap-highlight-color: transparent;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+.total-trigger:focus:not(:focus-visible) {
+  outline: none;
+}
+.tag-total-tooltip {
+  margin: 0;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: rgb(0 0 0 / 88%);
+  color: white;
+  font-size: 12px;
+  line-height: 1.5;
+  max-width: min(280px, calc(100vw - 24px));
+}
+.tag-total-tooltip dt {
+  overflow-wrap: anywhere;
+}
 .transactions-csv-actions {
   display: flex;
   justify-content: flex-end;
@@ -1288,6 +1566,16 @@ onMounted(async () => {
   min-width: 0;
   margin-left: 0;
 }
+.custom-range {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  width: min(100%, 380px);
+  gap: 12px;
+  align-items: center;
+}
+.custom-range > * {
+  min-width: 0;
+}
 .transaction-filters {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -1295,6 +1583,10 @@ onMounted(async () => {
   align-items: center;
 }
 @container transaction-filters (min-width: 440px) {
+  .custom-range {
+    width: min(100%, 460px);
+    grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+  }
   .transaction-filters {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }

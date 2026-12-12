@@ -50,6 +50,7 @@ const segmentHeight = computed(() =>
 const selectedIndex = computed(() => props.items.findIndex(item => item.value === model.value))
 const controlStyle = computed(() => ({
   '--segment-count': props.items.length,
+  '--segment-label-width': Math.max(4.5, ...props.items.map(item => item.label.length * 0.58)),
   '--segment-height': `${segmentHeight.value}px`,
   '--control-height': props.height === undefined ? 'auto' : `${props.height}px`,
   '--segment-font-size': props.compact ? '0.75rem' : '0.875rem',
@@ -115,7 +116,11 @@ const thumbStyle = computed(() => ({ transform: `translateX(${selectedIndex.valu
 @media (max-width: 599px) {
   .app-segmented-control :deep(.v-btn) {
     padding-inline: 2px;
-    font-size: clamp(0.625rem, calc(100cqi / var(--segment-count) / 4.5), var(--segment-font-size));
+    font-size: clamp(
+      0.625rem,
+      calc(100cqi / var(--segment-count) / var(--segment-label-width)),
+      var(--segment-font-size)
+    );
   }
 }
 @media (prefers-reduced-motion: reduce) {

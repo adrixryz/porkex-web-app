@@ -1,7 +1,50 @@
 <template>
   <AppDialog v-model="syncCenterOpen" :title="translate('Pending Changes')" max-width="720">
+    <v-alert v-if="firstBlockedMutation" type="warning" class="mb-4" role="alert">
+      {{
+        translate('Sync conflict. Review the blocked change before sending the remaining changes.')
+      }}
+    </v-alert>
     <p class="text-body-2 text-on-surface-variant mt-0 mb-4">
       {{ translate('Changes are sent in order. Confirmed changes leave this list.') }}
+    </p>
+    <div class="text-caption text-on-surface-variant mb-4" role="status">
+      {{
+        offlinePreparing
+          ? translate('Updating offline data…')
+          : offlineReady
+            ? translate('Offline data ready')
+            : translate('Offline data download incomplete')
+      }}
+      <div v-if="isOffline">{{ translate('No connection. Showing the last saved copy.') }}</div>
+      <div v-else-if="isServerUnavailable">
+        {{ translate('Server unavailable. Working locally.') }}
+      </div>
+      <div v-if="offlineDataUpdatedAt">
+        {{ translate('Offline data last updated {0}', { 0: offlineDataUpdatedAt }) }}
+      </div>
+    </div>
+    <p v-if="lastConfirmedAt" class="text-caption text-on-surface-variant mb-4">
+      {{ translate('Last change confirmed on this device {0}', { 0: lastConfirmedAt }) }}
+    </p>
+    <p v-if="recurringState !== 'ready'" class="text-caption mb-4">
+      {{
+        recurringState === 'blocked'
+          ? translate(
+              'A recurring expense is waiting for sufficient funds. Add funds or skip its next occurrence.'
+            )
+          : recurringState === 'pending'
+            ? translate('Recurring transactions are still updating. Totals may be incomplete.')
+            : translate(
+                'Recurring transactions could not be updated. Totals may be incomplete; we will retry.'
+              )
+      }}
+    </p>
+    <p
+      v-if="lastFlushError && !items.some(item => item.lastError === lastFlushError)"
+      class="text-warning mb-4"
+    >
+      {{ translate(lastFlushError) }}
     </p>
     <v-alert v-if="error" type="error" class="mb-4">{{ translate(error) }}</v-alert>
     <p
@@ -16,12 +59,12 @@
             )
       }}
     </p>
-    <p v-if="!items.length && !scheduledDeletes.length" class="mb-0">
+    <p v-if="!items.length && !scheduledDeletes.length && !lastFlushError" class="mb-0">
       {{ translate('No pending changes.') }}
     </p>
     <AppCard v-for="item in items" :key="item.id" class="mb-3">
       <AppCardBody>
-        <strong class="text-break">{{ describe(item) }}</strong>
+        <strong class="text-break">{{ describePendingActivity(item) }}</strong>
         <div class="text-caption">
           {{ new Date(item.createdAt).toLocaleString(dateLocale()) }} ·
           {{
@@ -35,9 +78,13 @@
         </div>
         <p v-if="item.lastError" class="text-warning mt-2">{{ translate(item.lastError) }}</p>
         <div class="d-flex flex-wrap ga-2 mt-3">
-          <AppButton size="small" :disabled="busy || !!sendingId" @click="retry(item)">{{
-            translate('Retry')
-          }}</AppButton>
+          <AppButton
+            v-if="item.lastError !== newerMovement"
+            size="small"
+            :disabled="busy || !!sendingId"
+            @click="retry(item)"
+            >{{ translate('Retry') }}</AppButton
+          >
           <AppButton
             v-if="canEdit(item)"
             size="small"
@@ -49,7 +96,7 @@
           <AppButton
             v-if="
               item.outcome === 'unknown' &&
-              /^\/(transactions(?:\/\d+)?|transfers(?:\/[A-Za-z0-9_-]+)?|recurring(?:\/\d+)?)$/.test(
+              /^\/(transactions(?:\/\d+)?|transfers(?:\/[A-Za-z0-9_-]+)?|recurring(?:\/(?:\d+|client\/[A-Za-z0-9_-]+))?)$/.test(
                 item.path
               ) &&
               item.method !== 'DELETE'
@@ -118,13 +165,18 @@
           :min="['openingBalance', 'balance'].includes(field) ? 0 : 0.01"
           @update:model-value="draft[field] = $event"
         />
+        <AppDateField
+          v-else-if="field.toLowerCase().includes('date')"
+          :model-value="String(draft[field] ?? '').slice(0, 10)"
+          :label="labels[field] || field"
+          :clearable="field === 'endDate'"
+          @update:model-value="draft[field] = $event"
+        />
         <AppTextField
           v-else
           v-model="draft[field]"
           :label="labels[field] || field"
-          :type="
-            field.toLowerCase().includes('date') ? 'date' : field === 'interval' ? 'number' : 'text'
-          "
+          :type="field === 'interval' ? 'number' : 'text'"
           :min="field === 'interval' ? 1 : undefined"
           :step="field === 'interval' ? 1 : undefined"
         />
@@ -173,8 +225,10 @@
         v-if="'period' in draft"
         v-model="draft.period"
         :items="[
+          { title: translate('Day'), value: 'DAY' },
           { title: translate('Week'), value: 'WEEK' },
-          { title: translate('Month'), value: 'MONTH' }
+          { title: translate('Month'), value: 'MONTH' },
+          { title: translate('Year'), value: 'YEAR' }
         ]"
         :label="translate('Period')"
       />
@@ -198,6 +252,11 @@
         v-model="draft.currency"
         :items="['USD', 'EUR', 'GBP', 'BRL', 'MXN', 'PEN']"
         :label="translate('Currency')"
+      />
+      <TimeZoneSelect
+        v-if="'timeZone' in draft"
+        :model-value="String(draft.timeZone)"
+        @update:model-value="draft.timeZone = $event"
       />
       <AppSelect
         v-if="'defaultPeriod' in draft"
@@ -265,6 +324,11 @@
     </AppFormFields>
   </AppDialog>
   <TransactionDialog
+    v-model="pendingMovementOpen"
+    :pending="pendingMovementItem"
+    :type="pendingMovementType"
+  />
+  <TransactionDialog
     v-model="confirmedMovementOpen"
     :transaction="confirmedMovement"
     :type="confirmedMovement?.type"
@@ -275,14 +339,26 @@
 <script setup lang="ts">
 import { t as translate } from '@/i18n'
 import { dateLocale } from '@/utils/date'
+import { lastConfirmedWrite } from '@/utils/syncStatus'
+import {
+  offlineLastUpdated,
+  offlinePreparing,
+  offlineReady,
+  WORKING_DATA_DIRTY
+} from '@/utils/offlineStatus'
 import AppFormFields from '@/components/ui/AppFormFields.vue'
 import { storagePersistence } from '@/utils/storagePersistence'
 import AppMoneyField from '@/components/ui/AppMoneyField.vue'
 import { transactionTypeOptions } from '@/utils/transactionTypes'
 import { computed, ref, onMounted, onUnmounted, watch } from 'vue'
-import { syncCenterOpen } from '@/composables/useSyncCenter'
+import { pendingMovement } from '@/composables/usePendingActivity'
+import { useProjectedCategories } from '@/composables/useProjectedCatalog'
+import { pendingAction, syncCenterOpen } from '@/composables/useSyncCenter'
+import { describePendingActivity } from '@/composables/usePendingActivity'
 import {
+  firstBlockedMutation,
   outboxRevision,
+  lastFlushError,
   ownedPending,
   sendingId,
   retryPending,
@@ -290,13 +366,16 @@ import {
   revisePending,
   type QueuedMutation
 } from '@/utils/outbox'
-import { getUser, syncPendingWrites, fetchJson } from '@/utils/api'
+import { isOffline, isServerUnavailable } from '@/utils/connection'
+import { getUser, setUser, syncPendingWrites, fetchJson, recurringState } from '@/utils/api'
 import { scheduledDeletes, scheduledDeleteLabel, undoDelete } from '@/utils/undoDelete'
 import { mutationError } from '@/utils/validation'
-import { readCache } from '@/utils/cache'
-import { useUnsavedChanges } from '@/composables/useUnsavedChanges'
+import { readCache, readFallbackCache } from '@/utils/cache'
+import { useAsyncData } from '@/composables/useAsyncData'
+import { newerMovement } from '@/utils/replay'
+import { hasBusyForms, hasUnsavedChanges, useUnsavedChanges } from '@/composables/useUnsavedChanges'
 import { useAccounts } from '@/composables/useAccounts'
-import type { Account, Category, Transaction, Transfer, RecurringRule, Tag } from '@/types'
+import type { Category, Transaction, Transfer, RecurringRule, Tag } from '@/types'
 import TransactionDialog from './TransactionDialog.vue'
 import TransferDialog from './TransferDialog.vue'
 import RecurringDialog from './RecurringDialog.vue'
@@ -307,9 +386,24 @@ import AppCard from './ui/AppCard.vue'
 import AppCardBody from './ui/AppCardBody.vue'
 import AppButton from './ui/AppButton.vue'
 import AppTextField from './ui/AppTextField.vue'
+import TimeZoneSelect from './TimeZoneSelect.vue'
+import { protectProfileChanges } from '@/utils/profile'
+import type { Profile } from '@/types'
+import AppDateField from './ui/AppDateField.vue'
 import CategorySelect from './CategorySelect.vue'
 import TagPicker from './TagPicker.vue'
 const error = ref('')
+const dateTime = computed(
+  () => new Intl.DateTimeFormat(dateLocale(), { dateStyle: 'medium', timeStyle: 'short' })
+)
+const offlineDataUpdatedAt = computed(() =>
+  offlineLastUpdated.value ? dateTime.value.format(offlineLastUpdated.value) : null
+)
+const lastConfirmedAt = computed(() => {
+  const user = getUser()
+  const instant = user ? lastConfirmedWrite(user.id) : null
+  return instant ? dateTime.value.format(instant) : null
+})
 const busy = ref(false)
 const discard = ref<QueuedMutation | null>(null)
 const editing = ref<QueuedMutation | null>(null)
@@ -322,7 +416,12 @@ useUnsavedChanges(
   () => !!editing.value && JSON.stringify(draft.value) !== cleanDraft.value,
   () => busy.value
 )
-const categories = ref<Category[]>([])
+const { data: confirmedCategories, run: loadCategories } = useAsyncData<Category[]>(
+  signal => fetchJson<Category[]>('/categories', { signal }),
+  [],
+  { cacheKey: '/categories' }
+)
+const categories = useProjectedCategories(confirmedCategories)
 const availableTags = ref<Tag[]>([])
 const orderedTagIds = computed(() =>
   Array.isArray(draft.value.ids)
@@ -338,8 +437,13 @@ function moveTag(index: number, offset: number) {
   ids[destination] = current
   draft.value.ids = ids
 }
-const { activeAccounts: accounts, run: loadAccounts } = useAccounts()
-const transferAccounts = ref<Account[]>([])
+const { activeAccounts: transferAccounts, run: loadAccounts } = useAccounts({ includeGoals: true })
+const accounts = computed(() => transferAccounts.value.filter(account => !account.isGoal))
+const pendingMovementItem = ref<QueuedMutation | null>(null)
+const pendingMovementType = computed(() =>
+  pendingMovementItem.value ? pendingMovement(pendingMovementItem.value)?.type : undefined
+)
+const pendingMovementOpen = ref(false)
 const confirmedMovement = ref<Transaction | null>(null),
   confirmedTransfer = ref<Transfer | null>(null),
   confirmedRule = ref<RecurringRule | null>(null)
@@ -374,11 +478,29 @@ watch(
     editing.value = null
     discard.value = null
     reconcilingId = null
+    pendingMovementOpen.value = false
+    pendingMovementItem.value = null
     confirmedMovementOpen.value = false
     confirmedTransferOpen.value = false
     confirmedRuleOpen.value = false
     syncCenterOpen.value = false
   }
+)
+// A network outage stays silent. Present a definitive conflict once, after any draft closes.
+let presented = ''
+watch(
+  [firstBlockedMutation, hasBusyForms, hasUnsavedChanges, busy],
+  ([blocked, saving, dirty, working]) => {
+    if (!blocked) {
+      presented = ''
+      return
+    }
+    const key = blocked.userId + ':' + blocked.id + ':' + blocked.lastError
+    if (presented === key || saving || dirty || working || blocked.userId !== getUser()?.id) return
+    presented = key
+    syncCenterOpen.value = true
+  },
+  { immediate: true, flush: 'post' }
 )
 const labels: Record<string, string> = {
   name: 'Name',
@@ -394,7 +516,11 @@ const labels: Record<string, string> = {
   targetAmount: 'Target amount',
   color: 'Category color'
 }
-const fields = computed(() => Object.keys(draft.value).filter(key => key in labels))
+const fields = computed(() =>
+  Object.keys(draft.value).filter(
+    key => key in labels && !(key === 'description' && 'comment' in draft.value)
+  )
+)
 const items = computed(() => {
   void outboxRevision.value
   const id = getUser()?.id
@@ -404,30 +530,14 @@ const items = computed(() => {
     return []
   }
 })
-function describe(item: QueuedMutation) {
-  const names: Record<string, string> = { POST: 'Create', PUT: 'Update', DELETE: 'Delete' }
-  const resources: Record<string, string> = {
-    transactions: 'movement',
-    accounts: 'account',
-    transfers: 'transfer',
-    goals: 'savings goal',
-    favorites: 'favorite',
-    recurring: 'recurring rule',
-    categories: 'category',
-    budgets: 'budget',
-    tags: 'tag',
-    profile: 'profile'
-  }
-  let body: Record<string, unknown> = {}
-  try {
-    body = item.body ? JSON.parse(item.body) : {}
-  } catch {
-    /* Preserve invalid stored payloads for explicit recovery. */
-  }
-  if (!body || typeof body !== 'object') body = {}
-  return `${translate(names[item.method] || item.method)} ${translate(resources[item.path.split('/')[1]!] || 'change')}${body.name || body.comment || body.description ? ': ' + (body.name || body.comment || body.description) : ''}`
-}
 function canEdit(item: QueuedMutation) {
+  if (item.method === 'POST' && item.path === '/transactions') {
+    try {
+      if (typeof JSON.parse(item.body ?? '{}').clientId === 'string') return true
+    } catch {
+      return false
+    }
+  }
   return (
     item.method !== 'DELETE' &&
     !item.path.endsWith('/order') &&
@@ -473,29 +583,56 @@ async function reconcile(item: QueuedMutation) {
     reconcilingId = null
   }
 }
+function refreshPendingZone(item: QueuedMutation) {
+  if (item.path !== '/profile' || !item.body?.includes('"timeZone"')) return
+  const profile = readCache<Profile>('/profile') ?? readFallbackCache<Profile>('/profile')
+  const current = getUser()
+  if (!current || current.id !== item.userId) return
+  const baseline = profile?.data.id === current.id ? profile.data.timeZone : current.timeZone
+  const { timeZone } = protectProfileChanges({ ...current, timeZone: baseline })
+  if (current.timeZone !== timeZone) setUser({ ...current, timeZone })
+}
+
 async function remove() {
   if (discard.value)
     await act(async () => {
-      await discardPending(discard.value!.id)
+      const item = discard.value!
+      await discardPending(item.id)
+      refreshPendingZone(item)
       discard.value = null
+      await syncPendingWrites()
     })
 }
 async function edit(item: QueuedMutation) {
+  if (pendingMovement(item)) {
+    pendingMovementItem.value = item
+    pendingMovementOpen.value = true
+    return
+  }
   await act(async () => {
-    categories.value = readCache<Category[]>('/categories')?.data ?? []
-    await loadAccounts()
-    try {
-      categories.value = await fetchJson<Category[]>('/categories')
-    } catch {
-      /* Cached catalogs keep local corrections available offline. */
-    }
-    transferAccounts.value = [...accounts.value, ...(readCache<Account[]>('/goals')?.data ?? [])]
-    availableTags.value = readCache<Tag[]>('/tags')?.data ?? []
-    draft.value = JSON.parse(item.body || '{}')
+    // Use the same local catalogs as the regular forms. Their refresh can finish after opening.
+    void loadAccounts()
+    void loadCategories()
+    availableTags.value =
+      readCache<Tag[]>('/tags')?.data ?? readFallbackCache<Tag[]>('/tags')?.data ?? []
+    draft.value = JSON.parse(item.deferredMovementEdit ?? item.body ?? '{}')
     cleanDraft.value = JSON.stringify(draft.value)
     editing.value = item
   })
 }
+watch(pendingAction, request => {
+  if (!request) return
+  pendingAction.value = undefined
+  const item = items.value.find(row => row.id === request.id)
+  if (!item) return
+  if (request.action === 'delete') discard.value = item
+  else if (canEdit(item)) void edit(item)
+  else {
+    syncCenterOpen.value = true
+    void reconcile(item)
+  }
+})
+
 async function save() {
   if (!editing.value) return
   const item = editing.value
@@ -504,7 +641,9 @@ async function save() {
     const message = mutationError(item.path, item.method, body)
     if (message) throw new Error(message)
     await revisePending(item.id, body)
+    refreshPendingZone(item)
     editing.value = null
+    window.dispatchEvent(new Event(WORKING_DATA_DIRTY))
   })
 }
 </script>

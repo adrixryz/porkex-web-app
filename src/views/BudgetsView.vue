@@ -56,53 +56,8 @@
             v-model="period"
             :label="translate('Budget period')"
             :items="localizedBudgetPeriods"
-            class="ml-sm-auto"
+            class="budget-period-toggle ml-sm-auto"
           />
-        </v-col>
-      </v-row>
-
-      <!-- SUMMARY -->
-
-      <v-row v-if="totals" class="mb-4 budget-stats">
-        <v-col cols="4">
-          <AppStatCard
-            :label="translate('Total Budgeted')"
-            responsive-text
-            :value-sizing-length="summaryValueLength"
-            :value="`${cs}${formatMoney(totals.amount)}`"
-            :caption="
-              translate('{0} budget{1}', { 0: totals.count, 1: totals.count === 1 ? '' : 's' })
-            "
-            label-class="text-caption text-on-surface-variant font-weight-medium mb-1"
-            class="fill-height"
-          />
-        </v-col>
-
-        <v-col cols="4">
-          <AppStatCard
-            :label="translate('Spent')"
-            responsive-text
-            :value-sizing-length="summaryValueLength"
-            :value="`${cs}${formatMoney(totals.spent)}`"
-            value-class="text-error"
-            :caption="translate('{0}% used across budgets', { 0: overallPercent })"
-            label-class="text-caption text-on-surface-variant font-weight-medium mb-1"
-            class="fill-height"
-          />
-        </v-col>
-
-        <v-col cols="4">
-          <AppStatCard
-            :label="translate('Remaining')"
-            responsive-text
-            :value-sizing-length="summaryValueLength"
-            :value="`${cs}${formatMoney(remainingTotal)}`"
-            :value-class="remainingTotal < 0 ? 'text-error' : 'text-success'"
-            label-class="text-caption text-on-surface-variant font-weight-medium mb-1"
-            class="fill-height"
-          >
-            <template #caption>{{ translate('Across all budgets') }}</template>
-          </AppStatCard>
         </v-col>
       </v-row>
 
@@ -132,7 +87,7 @@
                 class="mb-3"
                 ><template #subtitle
                   >{{ b.account?.name || 'Main' }} · {{ budgetPeriodName(b.period) }}</template
-                ><template #actions
+                ><template v-if="b.id > 0" #actions
                   ><AppIconButton
                     :icon="mdiPencilOutline"
                     :label="translate('Edit budget for {0}', { 0: b.category.name })"
@@ -231,6 +186,7 @@
 
           <AppMoneyField
             v-model="form.amount"
+            autofocus
             :label="translate('Budget amount')"
             :step-label="translate('budget amount')"
           />
@@ -282,6 +238,8 @@
 </template>
 
 <script setup lang="ts">
+import { useProjectedCategories } from '@/composables/useProjectedCatalog'
+import { useProjectedBudgets } from '@/composables/useProjectedBudgets'
 import { t as translate } from '@/i18n'
 import { useAccountQuery } from '@/composables/useAccountQuery'
 import {
@@ -316,7 +274,7 @@ import { getUser } from '@/utils/api'
 
 import { useUnsavedChanges } from '@/composables/useUnsavedChanges'
 
-import { mutationFeedback } from '@/utils/mutationFeedback'
+import { notifyMutation } from '@/utils/mutationFeedback'
 
 import { ref, onMounted, computed, watch } from 'vue'
 
@@ -341,8 +299,6 @@ import AppPageHeader from '@/components/ui/AppPageHeader.vue'
 import AppSelect from '@/components/ui/AppSelect.vue'
 import AccountFilter from '@/components/AccountFilter.vue'
 
-import AppStatCard from '@/components/ui/AppStatCard.vue'
-
 import { useAsyncData } from '@/composables/useAsyncData'
 
 import { useSnackbar } from '@/composables/useSnackbar'
@@ -351,7 +307,7 @@ import { api, fetchJson, isQueuedResponse } from '@/utils/api'
 
 import { formatMoney, useCurrencySymbol } from '@/utils/currency'
 
-import { todayInput } from '@/utils/date'
+import { todayInput, parseDateOnly } from '@/utils/date'
 
 import { getFirstDayOfWeek } from '@/utils/preferences'
 
@@ -386,7 +342,7 @@ const EMPTY_BUDGETS: BudgetsResponse = { budgets: [], totals: [] }
 
 const period = ref<BudgetPeriod>(initialBudgetPeriod(route.query.period))
 
-// `today` anchors the weekly/monthly window to the user's own calendar day:
+// `today` anchors the budget window to the user's own calendar day:
 
 // the backend computes the range in UTC but starts from this day, so the
 
@@ -396,6 +352,7 @@ const period = ref<BudgetPeriod>(initialBudgetPeriod(route.query.period))
 
 const {
   data,
+  savedAt,
 
   loading,
 
@@ -421,9 +378,16 @@ const {
   { cacheKey: () => `/budgets?weekStart=${getFirstDayOfWeek()}` }
 )
 
+const projectedBudgets = useProjectedBudgets({
+  data,
+  savedAt,
+  accounts,
+  period,
+  anchor: () => parseDateOnly(todayInput())!
+})
 const budgets = useCategorySortedRecords(
   () =>
-    data.value.budgets.filter(
+    projectedBudgets.value.filter(
       b =>
         b.period === period.value &&
         (accountFilter.value === null ||
@@ -431,39 +395,6 @@ const budgets = useCategorySortedRecords(
     ),
   () => accounts.value
 )
-
-const totals = computed(() =>
-  budgets.value.length
-    ? {
-        amount: round2(budgets.value.reduce((sum, b) => sum + b.amount, 0)),
-
-        spent: round2(budgets.value.reduce((sum, b) => sum + b.spent, 0)),
-
-        count: budgets.value.length
-      }
-    : null
-)
-
-const remainingTotal = computed(() =>
-  totals.value ? round2(totals.value.amount - totals.value.spent) : 0
-)
-const summaryValueLength = computed(() =>
-  Math.max(
-    `${cs.value}${formatMoney(totals.value?.amount ?? 0)}`.length,
-    `${cs.value}${formatMoney(totals.value?.spent ?? 0)}`.length,
-    `${cs.value}${formatMoney(remainingTotal.value)}`.length
-  )
-)
-
-const overallPercent = computed(() => {
-  const t = totals.value
-
-  if (!t || t.amount <= 0) return 0
-
-  return Math.round((t.spent / t.amount) * 100)
-})
-
-const round2 = (n: number) => Math.round(n * 100) / 100
 
 const progressColor = (b: Budget) => {
   if (b.overBudget) return 'error'
@@ -513,7 +444,7 @@ const deleting = ref(false)
 
 // depending on the caller remembering to run() it.
 
-const { data: categories } = useAsyncData<Category[]>(
+const { data: confirmedCategories } = useAsyncData<Category[]>(
   signal => fetchJson<Category[]>('/categories', { signal }),
 
   [],
@@ -521,6 +452,7 @@ const { data: categories } = useAsyncData<Category[]>(
   { immediate: true, cacheKey: '/categories' }
 )
 
+const categories = useProjectedCategories(confirmedCategories)
 // Categories without a budget for the period currently shown.
 
 const isEditing = computed(() => editingBudget.value !== null)
@@ -649,9 +581,7 @@ const submit = async () => {
     if (res.ok) {
       dialog.value = false
 
-      showSnack(
-        ...mutationFeedback(isQueuedResponse(res), editing ? 'Budget updated!' : 'Budget created!')
-      )
+      notifyMutation(isQueuedResponse(res), editing ? 'Budget updated!' : 'Budget created!')
     } else {
       const data = await res.json().catch(() => null)
 
@@ -681,7 +611,7 @@ const doDelete = async () => {
     const res = await api(`/budgets/${deletingBudget.value.id}`, { method: 'DELETE' })
 
     if (res.ok) {
-      showSnack(...mutationFeedback(isQueuedResponse(res), 'Budget deleted!'))
+      notifyMutation(isQueuedResponse(res), 'Budget deleted!')
 
       deleteDialog.value = false
     } else {
@@ -698,11 +628,9 @@ const doDelete = async () => {
 
 const loadBudgets = async () => {
   await fetchBudgets()
-
-  if (loadError.value) showSnack(loadError.value, 'error')
 }
 
-watch(period, loadBudgets)
+watch([todayInput, getFirstDayOfWeek], loadBudgets)
 
 onMounted(loadBudgets)
 
@@ -711,8 +639,8 @@ onMounted(() => void fetchAccounts())
 
 <style scoped>
 @media (max-width: 599px) {
-  .budget-stats {
-    --v-col-gap-x: 8px;
+  .budget-period-toggle {
+    width: 100%;
   }
 }
 .cursor-pointer {

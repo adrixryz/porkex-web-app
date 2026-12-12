@@ -12,6 +12,7 @@ const profile = {
   name: 'Remote',
   email: 'me@example.com',
   currency: 'EUR',
+  timeZone: 'Europe/Madrid',
   firstDayOfWeek: 'SUNDAY',
   defaultPeriod: 'month',
   decimalSeparator: ',',
@@ -39,6 +40,7 @@ it('groups profile loads and does not announce unchanged results again', async (
   response.resolve(new Response(JSON.stringify(profile)))
   await first
   expect(getCurrencyCode()).toBe('EUR')
+  expect(getUser()?.timeZone).toBe('Europe/Madrid')
   expect(getFirstDayOfWeek()).toBe('SUNDAY')
   const changed = vi.fn()
   window.addEventListener(USER_CHANGE_EVENT, changed)
@@ -59,7 +61,7 @@ it('protects only pending profile fields, including saves in flight', async () =
     userId: 1,
     method: 'PUT',
     path: '/profile',
-    body: '{"currency":"PEN"}'
+    body: '{"currency":"PEN","timeZone":"Asia/Tokyo"}'
   })
   activeProfileChanges.set('active', { userId: 1, patch: { name: 'Editing locally' } })
   // Keep the pending write blocked so the read cannot start a background flush.
@@ -72,6 +74,8 @@ it('protects only pending profile fields, including saves in flight', async () =
   )
   const result = await refreshAccountProfile()
   expect(result.currency).toBe('PEN')
+  expect(result.timeZone).toBe('Asia/Tokyo')
+  expect(getUser()?.timeZone).toBe('Asia/Tokyo')
   expect(result.name).toBe('Editing locally')
   expect(result.firstDayOfWeek).toBe('SUNDAY')
 })

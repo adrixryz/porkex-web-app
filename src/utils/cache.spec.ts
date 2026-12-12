@@ -42,6 +42,32 @@ describe('readCache / writeCache', () => {
     expect(readCache<string>('/x')?.data).toBe('second')
   })
 
+  it('reuses unchanged stores while keeping each read isolated from caller mutations', () => {
+    writeCache('/list', [{ id: 1 }])
+    const parse = vi.spyOn(JSON, 'parse')
+    try {
+      const first = readCache<{ id: number }[]>('/list')!
+      first.data[0]!.id = 9
+      expect(readCache('/list')?.data).toEqual([{ id: 1 }])
+      expect(parse).not.toHaveBeenCalled()
+      localStorage.setItem('porkex_cache', '{"/list":{"data":[{"id":2}],"savedAt":100}}')
+      expect(readCache('/list')?.data).toEqual([{ id: 2 }])
+      expect(parse).toHaveBeenCalledTimes(1)
+    } finally {
+      parse.mockRestore()
+    }
+  })
+
+  it('does not write the unchanged fallback store on an ordinary cache fill', () => {
+    const setItem = vi.spyOn(Storage.prototype, 'setItem')
+    try {
+      writeCache('/list', [])
+      expect(setItem.mock.calls.map(([key]) => key)).toEqual(['porkex_cache'])
+    } finally {
+      setItem.mockRestore()
+    }
+  })
+
   it('handles an empty array and an empty object', () => {
     writeCache('/list', [])
     writeCache('/obj', {})

@@ -1,9 +1,8 @@
-/** A pending write must never look like a server confirmation. */
-export function mutationFeedback(
-  queued: boolean,
-  confirmed: string,
-  superseded = false
-): [string, string] {
-  if (superseded) return ['A newer edit was kept. The movement has been refreshed.', 'info']
-  return queued ? ['Change saved on this device; waiting to sync.', 'info'] : [confirmed, 'success']
+import { showSnack } from '@/composables/useSnackbar'
+
+// Queued writes are visible in Pending Changes. Only report a confirmed result here.
+export function notifyMutation(queued: boolean, confirmed: string, superseded = false) {
+  if (queued) return
+  if (superseded) showSnack('A newer edit was kept. The movement has been refreshed.', 'info')
+  else showSnack(confirmed)
 }

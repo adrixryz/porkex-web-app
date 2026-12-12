@@ -35,19 +35,13 @@
           }
         "
       >
-        <v-row>
-          <v-col
-            cols="12"
-            sm="6"
-            md="4"
-            v-for="cat in filteredCategories"
-            :key="cat.id"
-            :data-category-id="cat.id"
-          >
+        <AppEntityGrid v-if="filteredCategories.length">
+          <div v-for="cat in filteredCategories" :key="cat.id" :data-category-id="cat.id">
             <AppCard class="cat-card fill-height">
               <AppCardBody>
                 <AppEntityHeader
                   :title="cat.name"
+                  stack-actions
                   :icon="mdiTagOutline"
                   :color="cat.color ?? undefined"
                   ><template #subtitle
@@ -83,26 +77,25 @@
                 ></AppEntityHeader>
               </AppCardBody>
             </AppCard>
-          </v-col>
-          <v-col v-if="filteredCategories.length === 0" cols="12">
-            <AppEmptyState
-              :icon="mdiShapePlusOutline"
-              :title="translate('No {0} categories yet', { 0: translate(filterLabel) })"
-              :description="
-                translate('Create one to start organizing your {0}.', {
-                  0: translate(filterLabel === 'income' ? 'earnings' : 'spending')
-                })
-              "
-              padding="12"
-            >
-              <template #actions>
-                <AppButton color="primary" :prepend-icon="mdiPlus" @click="openDialog()">
-                  {{ translate('New') }} {{ filterLabel }} {{ translate('category') }}
-                </AppButton>
-              </template>
-            </AppEmptyState>
-          </v-col>
-        </v-row>
+          </div>
+        </AppEntityGrid>
+        <AppEmptyState
+          v-else
+          :icon="mdiShapePlusOutline"
+          :title="translate('No {0} categories yet', { 0: translate(filterLabel) })"
+          :description="
+            translate('Create one to start organizing your {0}.', {
+              0: translate(filterLabel === 'income' ? 'earnings' : 'spending')
+            })
+          "
+          padding="12"
+        >
+          <template #actions>
+            <AppButton color="primary" :prepend-icon="mdiPlus" @click="openDialog()">
+              {{ translate('New') }} {{ filterLabel }} {{ translate('category') }}
+            </AppButton>
+          </template>
+        </AppEmptyState>
       </div>
     </template>
 
@@ -250,6 +243,10 @@
 </template>
 
 <script setup lang="ts">
+import { useProjectedCategories } from '@/composables/useProjectedCatalog'
+import { pendingActivity } from '@/composables/usePendingActivity'
+import { categoryReferences, localCategoryId } from '@/utils/categoryDependencies'
+import { discardPending } from '@/utils/outbox'
 import { t as translate } from '@/i18n'
 import CategorySelect from '@/components/CategorySelect.vue'
 import AppDragHandle from '@/components/ui/AppDragHandle.vue'
@@ -258,13 +255,14 @@ import { useReorderableList } from '@/composables/useReorderableList'
 import AppFormFields from '@/components/ui/AppFormFields.vue'
 import AppCardBody from '@/components/ui/AppCardBody.vue'
 import AppPageSkeleton from '@/components/AppPageSkeleton.vue'
+import AppEntityGrid from '@/components/ui/AppEntityGrid.vue'
 import AppEntityHeader from '@/components/ui/AppEntityHeader.vue'
 import AppSegmentedControl from '@/components/ui/AppSegmentedControl.vue'
 import { validCatalogName, catalogNameHint } from '@/utils/catalogNames'
 import { transactionTypeOptions } from '@/utils/transactionTypes'
 import { useUnsavedChanges } from '@/composables/useUnsavedChanges'
-import { mutationFeedback } from '@/utils/mutationFeedback'
-import { ref, onMounted, computed } from 'vue'
+import { notifyMutation } from '@/utils/mutationFeedback'
+import { ref, onMounted, computed, watch } from 'vue'
 import { useSnackbar } from '@/composables/useSnackbar'
 import AppButton from '@/components/ui/AppButton.vue'
 import AppCard from '@/components/ui/AppCard.vue'
@@ -312,7 +310,7 @@ const deleting = ref(false)
 const { showSnack } = useSnackbar()
 
 const {
-  data: categories,
+  data: confirmedCategories,
   loading,
   hasLoaded,
   error: categoriesError,
@@ -321,6 +319,13 @@ const {
   cacheKey: '/categories'
 })
 
+const categories = useProjectedCategories(confirmedCategories)
+// The delete dialog can open from the local list before a refresh finishes.
+watch(categories, items => {
+  if (!deletingCat.value || deleting.value || deleteError.value) return
+  const current = items.find(item => item.id === deletingCat.value?.id)
+  if (current) deletingCat.value = current
+})
 const colorOptions = [
   '#EA4335',
   '#FBBC04',
@@ -374,7 +379,7 @@ const {
       if (!response.ok)
         throw new Error((await response.json()).error || 'Could not save category order.')
       if (!isQueuedResponse(response)) await loadCategories()
-      showSnack(...mutationFeedback(isQueuedResponse(response), 'Category order updated.'))
+      notifyMutation(isQueuedResponse(response), 'Category order updated.')
     } catch (error) {
       showSnack(error instanceof Error ? error.message : 'Could not save category order.', 'error')
     } finally {
@@ -389,7 +394,7 @@ useUnsavedChanges(
 
 const reassignOptions = computed(() =>
   categoryOrder.value.filter(
-    c => c.type === deletingCat.value?.type && c.id !== deletingCat.value?.id
+    c => c.id > 0 && c.type === deletingCat.value?.type && c.id !== deletingCat.value?.id
   )
 )
 
@@ -425,6 +430,19 @@ const submitCat = async () => {
   const url = isEditing.value ? `/categories/${editingId.value}` : '/categories'
   const method = isEditing.value ? 'PUT' : 'POST'
   try {
+    const editedId = editingId.value
+    if (
+      editedId !== null &&
+      editedId < 0 &&
+      categories.value.find(c => c.id === editedId)?.type !== catForm.value.type &&
+      pendingActivity.value.some(
+        op =>
+          op.path !== '/categories/order' &&
+          !op.path.startsWith('/categories/') &&
+          categoryReferences(op).includes(editedId)
+      )
+    )
+      throw new Error('Move or discard the changes using this category before changing its type.')
     const res = await api(url, {
       method,
       body: JSON.stringify({
@@ -435,11 +453,9 @@ const submitCat = async () => {
     })
     if (res.ok) {
       dialog.value = false
-      showSnack(
-        ...mutationFeedback(
-          isQueuedResponse(res),
-          isEditing.value ? 'Category updated!' : 'Category created!'
-        )
+      notifyMutation(
+        isQueuedResponse(res),
+        isEditing.value ? 'Category updated!' : 'Category created!'
       )
     } else {
       const data = await res.json().catch(() => null)
@@ -472,17 +488,27 @@ const doDelete = async () => {
   deleteError.value = ''
   const query = reassignTo.value !== null ? `?reassignTo=${reassignTo.value}` : ''
   try {
+    const id = deletingCat.value.id
+    if (id < 0) {
+      const creation = pendingActivity.value.find(
+        item =>
+          item.path === '/categories' && item.method === 'POST' && localCategoryId(item.id) === id
+      )
+      if (creation && !creation.attempts && creation.outcome !== 'unknown') {
+        await discardPending(creation.id, true)
+        closeDelete()
+        return
+      }
+    }
     const res = await api(`/categories/${deletingCat.value.id}${query}`, { method: 'DELETE' })
     if (res.ok) {
       const data = await res.json().catch(() => null)
       const moved = data?.moved ?? 0
-      showSnack(
-        ...mutationFeedback(
-          isQueuedResponse(res),
-          moved > 0
-            ? `Category deleted, ${moved} movement${moved === 1 ? '' : 's'} moved.`
-            : 'Category deleted!'
-        )
+      notifyMutation(
+        isQueuedResponse(res),
+        moved > 0
+          ? `Category deleted, ${moved} movement${moved === 1 ? '' : 's'} moved.`
+          : 'Category deleted!'
       )
       closeDelete()
     } else {

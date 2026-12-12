@@ -3,6 +3,7 @@ import { installTestLocks } from '@/utils/locks.test-helper'
 import { setToken, setUser } from '@/utils/api'
 import { beforeEach, describe, expect, it, vi, afterEach } from 'vite-plus/test'
 import { flushPromises, mount, enableAutoUnmount } from '@vue/test-utils'
+import AppDateField from './ui/AppDateField.vue'
 import TransactionDialog from './TransactionDialog.vue'
 import { writeCache } from '@/utils/cache'
 import type { Category } from '@/types'
@@ -82,6 +83,36 @@ beforeEach(() => {
   installTestLocks()
   setToken('test-token')
   setUser({ id: 1, name: 'Test', email: 'test@example.com' })
+})
+
+it('omits the date for new and edited favorites and defaults to today when using one', async () => {
+  vi.stubGlobal('fetch', networkDown())
+  try {
+    const wrapper = await openDialog()
+    const favorite = {
+      id: 'lunch',
+      name: 'Lunch',
+      type: 'Expense' as const,
+      amount: 12,
+      comment: '',
+      categoryId: 1,
+      tagIds: []
+    }
+    await wrapper.setProps({ modelValue: false, favoriteMode: true, draft: favorite })
+    await wrapper.setProps({ modelValue: true })
+    expect(wrapper.findComponent(AppDateField).exists()).toBe(false)
+    const favoriteName = () => wrapper.get('[label="Favorite name"]').attributes('autofocus')
+    expect(favoriteName()).toBe('true')
+    await wrapper.setProps({ modelValue: false, favorite })
+    await wrapper.setProps({ modelValue: true })
+    expect(wrapper.findComponent(AppDateField).exists()).toBe(false)
+    expect(favoriteName()).toBe('false')
+    await wrapper.setProps({ modelValue: false, favorite: null, favoriteMode: false })
+    await wrapper.setProps({ modelValue: true })
+    expect(wrapper.getComponent(AppDateField).props('modelValue')).toBe(todayInput())
+  } finally {
+    vi.unstubAllGlobals()
+  }
 })
 
 describe('TransactionDialog categories offline', () => {

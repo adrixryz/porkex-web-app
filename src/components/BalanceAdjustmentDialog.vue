@@ -8,8 +8,8 @@
   >
     <v-form @submit.prevent="save">
       <AppFormFields>
-        <AppMoneyField v-model="amount" :label="translate('Adjusted balance')" :min="0" />
-        <AppTextField v-model="date" :label="translate('Date')" type="date" :max="todayInput()" />
+        <AppMoneyField v-model="amount" autofocus :label="translate('Adjusted balance')" :min="0" />
+        <AppDateField v-model="date" :label="translate('Date')" :max="todayInput()" />
         <v-alert v-if="error" type="error">{{ translate(error) }}</v-alert>
         <AppButton
           type="submit"
@@ -38,7 +38,7 @@ import { useSnackbar } from '@/composables/useSnackbar'
 import { useUnsavedChanges } from '@/composables/useUnsavedChanges'
 import AppDialog from './ui/AppDialog.vue'
 import AppButton from './ui/AppButton.vue'
-import AppTextField from './ui/AppTextField.vue'
+import AppDateField from './ui/AppDateField.vue'
 
 const props = defineProps<{ modelValue: boolean; adjustment: BalanceAdjustment | null }>()
 const emit = defineEmits<{ 'update:modelValue': [boolean]; saved: [] }>()
@@ -88,11 +88,7 @@ async function save() {
       }
     )
     if (!response.ok) throw new Error((await response.json()).error)
-    showSnack(
-      isQueuedResponse(response)
-        ? 'Adjustment saved on this device. Pending synchronization.'
-        : 'Balance adjustment updated.'
-    )
+    if (!isQueuedResponse(response)) showSnack('Balance adjustment updated.')
     emit('update:modelValue', false)
     emit('saved')
   } catch (e) {

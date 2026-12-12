@@ -1,7 +1,11 @@
+import { throughHeaders } from './recurrenceSchedule'
 import { requiresEditStamp } from './editStamp'
+import { getTimeZone, refreshCalendar } from './calendar'
+import { deviceTimeZone } from './timeZone'
 import { ref } from 'vue'
 import { mutationError } from './validation'
-import { showSnack } from '@/composables/useSnackbar'
+import { checkConflict, replayBody, missingStamp } from './replay'
+import { cancelBackground, stageBackground } from './backgroundSync'
 import type { User } from '@/types'
 import { clearCache, invalidateCache } from './cache'
 import {
@@ -17,14 +21,19 @@ import {
   hasLegacyOutbox,
   lastFlushError,
   ownedPending,
+  pendingForDisplay,
   pendingCount,
   setOutboxUser,
+  settleCategory,
+  settleInitialWrite,
+  blockNewerEdit,
   withSendLock,
   type QueuedMutation
 } from './outbox'
 import { requestRevalidation } from './revalidation'
 import { sharedRead } from './sharedReads'
-import { pendingAccountWrites } from './pendingAccountWrites'
+import { recordConfirmedWrite } from './syncStatus'
+import { offlineReady, WORKING_DATA_DIRTY } from './offlineStatus'
 
 const API_ORIGIN = (import.meta.env.VITE_API_BASE ?? '').replace(/\/+$/, '')
 const API_BASE = `${API_ORIGIN}/api`
@@ -61,14 +70,28 @@ export function getSessionIdentity(): string {
 }
 
 function announceSession() {
+  refreshCalendar()
   setOutboxUser(getToken() ? (getUser()?.id ?? null) : null)
   window.dispatchEvent(new Event(USER_CHANGE_EVENT))
+}
+
+function forgetSessionSnapshot(userId: number | undefined) {
+  if (userId !== undefined && typeof indexedDB !== 'undefined')
+    void import('./localTransactions')
+      .then(({ forgetLocalTransactions }) => forgetLocalTransactions(userId))
+      .catch(() => {})
+}
+
+function clearSessionReads(userId: number | undefined) {
+  cancelBackground()
+  clearCache()
+  forgetSessionSnapshot(userId)
 }
 
 export function setToken(token: string) {
   if (getToken() !== token) {
     sessionGeneration += 1
-    clearCache()
+    clearSessionReads(getUser()?.id)
   }
   localStorage.setItem(TOKEN_KEY, token)
 }
@@ -76,17 +99,19 @@ export function setToken(token: string) {
 export function setUser(user: User) {
   if (getUser()?.id !== user.id) {
     sessionGeneration += 1
-    clearCache()
+    clearSessionReads(getUser()?.id)
   }
   localStorage.setItem(USER_KEY, JSON.stringify(user))
   announceSession()
 }
 
 export function clearAuth() {
+  const userId = getUser()?.id
   sessionGeneration += 1
   localStorage.removeItem(TOKEN_KEY)
   localStorage.removeItem(USER_KEY)
-  clearCache()
+  refreshCalendar()
+  clearSessionReads(userId)
   // Saved changes belong to their account and survive expiration/sign-out.
   setOutboxUser(null)
   resetConnection()
@@ -181,16 +206,19 @@ const WRITE_TIMEOUT_MS = 45_000
 // An aborted request may have reached the server, so it is queued as unknown
 // with its original create/edit identifiers and retried through the outbox.
 const QUEUEABLE_WRITE_TIMEOUT_MS = 4_000
+// Once a working copy exists, let a fast response report validation errors
+// inline, but move slower saves to durable background replay promptly.
+const INTERACTIVE_WRITE_TIMEOUT_MS = 350
 const AUTH_TIMEOUT_MS = 30_000
 
-function browserTimeZone(): string {
-  return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
-}
-
-function requestHeaders(session: Session, headers?: HeadersInit, timeZone = browserTimeZone()) {
+function requestHeaders(session: Session, headers?: HeadersInit, timeZone = getTimeZone()) {
   const result = new Headers(headers)
   result.set('Content-Type', 'application/json')
   result.set('X-Porkex-Time-Zone', timeZone)
+  if (session.userId && pendingCount.value) {
+    const day = throughHeaders(pendingForDisplay(session.userId))['X-Porkex-Through-Day']
+    if (day) result.set('X-Porkex-Through-Day', day)
+  }
   if (session.token) result.set('Authorization', `Bearer ${session.token}`)
   return result
 }
@@ -246,37 +274,21 @@ function confirmedWrite(path: string, notify = true) {
         ? ['/favorites']
         : WRITE_INVALIDATES
   invalidateCache(...affected)
+  window.dispatchEvent(new Event(WORKING_DATA_DIRTY))
   if (notify) requestRevalidation()
 }
 
 async function sendQueued(mutation: QueuedMutation, session: Session): Promise<Response> {
   assertCurrent(session)
-  if (requiresEditStamp(mutation.method, mutation.path)) {
-    const payload = JSON.parse(mutation.body ?? '{}') as Record<string, unknown>
-    if (!payload.mutationId || !payload.editedAt) {
-      return new Response(
-        JSON.stringify({
-          error:
-            'This older edit has no original save time. Retry explicitly to apply it as a new edit, or discard it.'
-        }),
-        { status: 428 }
-      )
-    }
-  }
-  // Older catalog creates did not have a stable create key. Use the saved
-  // operation ID, never a fresh UUID on every replay.
-  let body = mutation.body
-  if (mutation.method === 'POST' && ['/categories', '/budgets'].includes(mutation.path) && body) {
-    const parsed = JSON.parse(body) as Record<string, unknown>
-    if (!parsed.clientId) body = JSON.stringify({ ...parsed, clientId: mutation.id })
-  }
+  const body = replayBody(mutation)
+  if (body === undefined) return missingStamp()
   activeWrites.value += 1
   try {
     let response: Response
     try {
       response = await fetch(`${API_BASE}${mutation.path}`, {
         method: mutation.method,
-        headers: requestHeaders(session),
+        headers: requestHeaders(session, undefined, mutation.timeZone),
         signal: withTimeout(undefined, QUEUEABLE_WRITE_TIMEOUT_MS),
         ...(body !== null ? { body } : {})
       })
@@ -284,11 +296,13 @@ async function sendQueued(mutation: QueuedMutation, session: Session): Promise<R
       if (isNetworkFailure(error)) markServerUnavailable()
       throw error
     }
+    response = await checkConflict(mutation.path, mutation.method, response)
     noteServerResponse(response)
     if (response.status === 401) expireSession(session)
     else if (isCurrent(session)) {
       recordRecurringState(response, session)
       if (response.ok || (mutation.method === 'DELETE' && response.status === 404)) {
+        if (session.userId !== null) recordConfirmedWrite(session.userId)
         if (response.ok) {
           const data: unknown = await response
             .clone()
@@ -297,14 +311,6 @@ async function sendQueued(mutation: QueuedMutation, session: Session): Promise<R
           window.dispatchEvent(
             new CustomEvent('porkex-mutation-confirmed', { detail: { mutation, data } })
           )
-        }
-        if (mutation.method === 'PUT' && /^\/transactions\/\d+$/.test(mutation.path)) {
-          const data = await response
-            .clone()
-            .json()
-            .catch(() => null)
-          if (data?.syncStatus === 'superseded')
-            showSnack('A newer edit was kept. The movement has been refreshed.', 'info')
         }
         confirmedWrite(mutation.path, false)
         if (mutation.method === 'DELETE')
@@ -366,6 +372,7 @@ export async function api(path: string, options: RequestInit = {}): Promise<Resp
   const session = captureSession()
   const method = (options.method ?? 'GET').toUpperCase()
   const isRead = method === 'GET' || method === 'HEAD'
+  const accountEdit = method === 'PUT' && /^\/accounts\/[^/?]+$/.test(path)
   let body = withClientId(method, path, options.body ?? null)
   if (requiresEditStamp(method, path) && typeof body === 'string') {
     const payload = JSON.parse(body)
@@ -409,29 +416,23 @@ export async function api(path: string, options: RequestInit = {}): Promise<Resp
 
   if (!session.token || session.userId === null) throw new Error('Sign in before saving changes.')
   const userId = session.userId
-  const queueable = path !== '/password'
-  if (queueable && body !== null && typeof body !== 'string') {
+  if (body !== null && typeof body !== 'string') {
     throw new Error('This change cannot be safely stored for synchronization.')
   }
-  const timeZone = browserTimeZone()
+  const timeZone = getTimeZone()
   const profileWrite =
     path === '/profile' && method === 'PUT' && typeof body === 'string' ? crypto.randomUUID() : null
   if (profileWrite)
     activeProfileChanges.set(profileWrite, { userId, patch: JSON.parse(body as string) })
-  const accountWrite =
-    method === 'PUT' && /^\/accounts\/[^/?]+$/.test(path) && typeof body === 'string'
-      ? crypto.randomUUID()
-      : null
-  if (accountWrite)
-    pendingAccountWrites.set(accountWrite, { userId, path, method, body: body as string })
-  const savePending = async (alreadyAttempted = false) => {
-    if (!alreadyAttempted) assertCurrent(session)
-    await enqueue({
-      id: crypto.randomUUID(),
+  const operationId = crypto.randomUUID()
+  const persist = (sending: boolean) =>
+    enqueue({
+      id: operationId,
       userId,
       method,
       path,
-      ...(alreadyAttempted
+      ...(accountEdit ? { timeZone } : {}),
+      ...(sending
         ? {
             outcome: 'unknown' as const,
             lastError: 'The server could not confirm this change. It remains saved on this device.'
@@ -439,55 +440,75 @@ export async function api(path: string, options: RequestInit = {}): Promise<Resp
         : {}),
       body: typeof body === 'string' ? body : null
     })
+  const savedPending = () => {
     // A logout during a failed request must not lose the old account's write.
     // It stays owned by that account, and must never report success in the new session.
     assertCurrent(session)
-    window.dispatchEvent(new Event('porkex-read-failed'))
+    window.dispatchEvent(new Event(WORKING_DATA_DIRTY))
     return queuedResponse()
   }
 
   activeWrites.value += 1
   try {
+    // Replay may hold the send lock while Render wakes up. Appending behind
+    // an existing write only needs the short storage lock; no network I/O.
+    if (
+      !hasLegacyOutbox() &&
+      (navigator.onLine === false || isServerUnavailable.value || ownedPending(userId).length > 0)
+    ) {
+      assertCurrent(session)
+      await persist(false)
+      return savedPending()
+    }
     return await withSendLock(userId, async () => {
       assertCurrent(session)
-      // No request can reach the server while the device is offline. Save the
-      // new operation behind the existing queue without attempting a replay.
-      // Legacy unowned entries still require their normal ownership check.
-      if ((navigator.onLine === false || isServerUnavailable.value) && !hasLegacyOutbox())
-        return savePending()
       await verifyLegacyOwner(session)
       assertCurrent(session)
       // Preserve FIFO without making a new form wait for every older request.
       // Recovery will replay the queue, including this operation, in order.
       if (ownedPending(userId).length > 0) {
-        if (!queueable) throw new Error('Sync your pending changes before changing the password.')
-        return savePending()
+        await persist(false)
+        return savedPending()
       }
+      await persist(true)
+      assertCurrent(session)
       let response: Response
       try {
         response = await fetch(`${API_BASE}${path}`, {
           ...options,
           method,
           body: body ?? undefined,
-          signal: withTimeout(options.signal, QUEUEABLE_WRITE_TIMEOUT_MS),
+          signal: withTimeout(
+            options.signal,
+            offlineReady.value ? INTERACTIVE_WRITE_TIMEOUT_MS : QUEUEABLE_WRITE_TIMEOUT_MS
+          ),
           headers: requestHeaders(session, options.headers, timeZone)
         })
       } catch (error) {
-        if (!queueable || !isNetworkFailure(error)) throw error
-        markServerUnavailable()
-        return await savePending(true)
+        if (isNetworkFailure(error)) markServerUnavailable()
+        return savedPending()
       }
       if ([408, 502, 503, 504].includes(response.status)) {
         noteServerResponse(response)
-        return await savePending(true)
+        return savedPending()
       }
+      if ((await checkConflict(path, method, response)) !== response) {
+        await blockNewerEdit(operationId)
+        confirmedWrite(path)
+        return queuedResponse()
+      }
+      if (path === '/categories' && method === 'POST') await settleCategory(operationId, response)
+      else await settleInitialWrite(operationId)
       const handled = handleResponse(response, session)
-      if (response.ok) confirmedWrite(path)
+      if (response.ok) {
+        recordConfirmedWrite(userId)
+        confirmedWrite(path)
+        await stageBackground(true)
+      }
       return handled
     })
   } finally {
     if (profileWrite) activeProfileChanges.delete(profileWrite)
-    if (accountWrite) pendingAccountWrites.delete(accountWrite)
     activeWrites.value -= 1
   }
 }
@@ -627,7 +648,10 @@ export function syncPendingWrites(): Promise<void> {
         if (flushed.stopped !== 'more') return
       }
     } finally {
-      if (sent > 0 && isCurrent(session)) requestRevalidation()
+      if (sent > 0 && isCurrent(session)) {
+        requestRevalidation()
+        await stageBackground(true)
+      }
     }
   })().finally(() => {
     synchronizing = null
@@ -663,7 +687,7 @@ export async function fetchJson<T>(path: string, options: RequestInit = {}): Pro
 export async function authApi(path: string, body: unknown): Promise<Response> {
   return fetch(`${AUTH_BASE}${path}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Porkex-Time-Zone': browserTimeZone() },
+    headers: { 'Content-Type': 'application/json', 'X-Porkex-Time-Zone': deviceTimeZone() },
     body: JSON.stringify(body),
     signal: withTimeout(undefined, AUTH_TIMEOUT_MS)
   })
@@ -672,6 +696,16 @@ export async function authApi(path: string, body: unknown): Promise<Response> {
 setOutboxUser(getToken() ? (getUser()?.id ?? null) : null)
 window.addEventListener('storage', event => {
   if (event.key === TOKEN_KEY || event.key === USER_KEY || event.key === null) {
+    if (event.key === USER_KEY) {
+      try {
+        const owner: unknown = JSON.parse(event.oldValue || 'null')?.id
+        if (typeof owner === 'number' && owner !== getUser()?.id) forgetSessionSnapshot(owner)
+      } catch {
+        // A damaged session marker cannot identify a snapshot.
+      }
+    } else if (event.key === TOKEN_KEY && event.oldValue !== event.newValue) {
+      forgetSessionSnapshot(getUser()?.id)
+    }
     sessionGeneration += 1
     resetConnection()
     recurringState.value = 'ready'
